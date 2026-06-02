@@ -1,0 +1,45 @@
+syntax = "proto2";
+option cc_generic_services = true;
+
+package test;
+
+enum OpType {
+  GET = 0;
+  PUT = 1;
+  DELETE = 2;
+  UPDATE = 3;
+  SCAN = 4;
+  PAUSE = 5;
+  STOP = 6;
+  // send recover op to alternate node, to setup a new server
+  RECOVER = 7;
+  // send restore op to the broken node, to test if it has recovered from failure
+  RESTORE = 8;
+};
+
+message PerfRequest {
+  optional string key = 1;
+  optional string value = 2;
+  optional OpType type = 3;
+  optional int32 record_cnt = 4;
+
+  optional string edits = 5;
+  optional int64 time = 6;
+  optional int32 id = 7;
+};
+
+message PerfReply {
+  optional bool ok = 1;
+  optional string key = 2;
+  optional string value = 3;
+  optional string status = 4;
+  optional int64 id = 5;
+  optional int64 keynum = 6;
+  repeated string scanned_values = 7;
+
+  optional int64 time = 8;
+};
+
+service PerfTest {
+  rpc Test(PerfRequest) returns (PerfReply) {}
+};

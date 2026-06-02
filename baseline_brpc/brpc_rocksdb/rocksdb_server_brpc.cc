@@ -1,0 +1,478 @@
+#include <gflags/gflags.h>
+#include <brpc/server.h>
+#include <brpc/rdma/rdma_helper.h>
+
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <numeric>
+#include <mutex>
+
+#include <rocksdb/db.h>
+#include <rocksdb/slice.h>
+#include <rocksdb/options.h>
+
+#include "test.pb.h"
+#include "cpu_utilization.h"
+
+DEFINE_string(server_address, "", "Server listen address, may be IPV4/IPV6/UDS.");
+DEFINE_bool(is_single, false, "");
+DEFINE_string(db_path, "", "db path of rocksdb");
+DEFINE_bool(use_rdma, true, "Use RDMA or not");
+
+using test::PerfRequest;
+using test::PerfReply;
+
+static std::atomic<bool> g_shutdown_server_flag{false};
+static bool g_enable_stats;
+
+static uint64_t g_kv_size;
+
+int parse_point(const std::string &addr, butil::EndPoint &point){
+  if (butil::str2endpoint(addr.c_str(), &point) < 0) {
+    std::cerr << "Invalid listen address:" << addr;
+    return -1;
+  } 
+  return 0;
+}
+
+void ShutdownServer(brpc::Server* server)
+{
+  while (!g_shutdown_server_flag)
+  {
+    // blocked
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+  }
+  server->Stop(0);
+  server->Join();
+}
+
+std::mutex data_copy_mutex;
+struct Stats
+{
+  // Stats variables for each server thread
+  std::atomic<uint64_t> total_bytes{0};
+  std::atomic<uint64_t> total_requests{0};
+  std::atomic<uint64_t> total_latencies{0};
+  // each latency in nanoseconds
+  std::vector<uint64_t> latencies;
+  std::vector<double> cpu_utilizations;
+
+  Stats() {}
+  Stats(const Stats &other)
+  {
+    total_bytes = other.total_bytes.load(std::memory_order_acquire);
+    total_latencies = other.total_latencies.load(std::memory_order_acquire);
+    total_requests = other.total_requests.load(std::memory_order_acquire);
+    latencies = other.latencies;
+    cpu_utilizations = other.cpu_utilizations;
+  }
+  void clear()
+  {
+    total_bytes = 0;
+    total_latencies = 0;
+    total_requests = 0;
+    cpu_utilizations.clear();
+    cpu_utilizations.shrink_to_fit();
+    latencies.clear();
+    latencies.shrink_to_fit();
+  }
+};
+
+
+namespace test {
+class PerfTestImpl : public PerfTest {
+public:
+  PerfTestImpl(const std::string &server_addr, const std::string &db_path) 
+  : server_address_(server_addr), db_path_(db_path)
+  {
+    rocksdb::Options options;
+    // optimize rocksdb for Level-Styele Compaction
+    options.OptimizeLevelStyleCompaction();
+    // Rocksdb Internal Threads pool
+    options.IncreaseParallelism(8);
+    // create the DB if it's not already present
+    options.create_if_missing = true;
+    // * set direct io and direct reads, same as rubbledb
+    options.use_direct_io_for_flush_and_compaction = true;
+    options.use_direct_reads = true;
+    // open rocksdb
+    rocksdb::Status s = rocksdb::DB::Open(options, db_path_, &db_);
+    assert(s.ok());
+    std::cout << "Rocksdb opened: " << db_path_ << std::endl;
+    
+    cpu_monitor_ = std::thread(&PerfTestImpl::MonitorCPUUsage, this, std::ref(this->server_stats_.cpu_utilizations));
+    stats_recorder_ = std::thread(&PerfTestImpl::RecordStats, this, std::ref(this->server_stats_));
+  }
+
+  ~PerfTestImpl() 
+  {
+    if (cpu_monitor_.joinable()) {
+      cpu_monitor_.join();
+    }
+    if (stats_recorder_.joinable()){
+      stats_recorder_.join();
+    }
+    db_->Close();
+    delete db_;
+    std::cout << "\nRocksDB Server: " << this->server_address_ << " is shutting down......\n" << std::endl;
+  }
+
+  // when a request comes, do some pre-processes
+  void Test(google::protobuf::RpcController* cntl_base,
+            const PerfRequest* request,
+            PerfReply* reply,
+            google::protobuf::Closure* done)
+  {
+    brpc::ClosureGuard done_guard(done);
+
+    if (request->type() == test::PAUSE)
+    {
+      // trigger recorder once
+      this->pause_flag_.store(true, std::memory_order_release);
+      reply->set_ok(true);
+    }
+    else if (request->type() == test::STOP)
+    {
+      // trigger recorder once, and then shut down server
+      this->pause_flag_.store(true, std::memory_order_release);
+      this->to_stop_flag_.store(true, std::memory_order_release);
+      reply->set_ok(true);
+    }
+    else
+    {
+      // start timer
+      // 初始化/统计，会将 timer 设置为 false
+      if (!this->start_timing_flag_.load(std::memory_order_acquire)) {
+        this->start_timing_flag_.store(true, std::memory_order_release);
+      }
+      
+      auto arrive_time = std::chrono::steady_clock::now(); // record request arrive time
+      uint64_t key_size = request->key().size();
+      uint64_t value_size = request->value().size();
+
+      this->HandleRequest(request, reply);
+
+      auto complete_time = std::chrono::steady_clock::now(); // record request complete time
+      uint64_t latency_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(complete_time - arrive_time).count();
+      uint64_t reply_value_size = reply->value().size();
+
+      // record the statistics
+      if (g_enable_stats)
+      {
+        this->server_stats_.latencies.push_back(latency_ns);
+        this->server_stats_.total_latencies += latency_ns;
+        this->server_stats_.total_requests++;
+        // 当 Put 时，reply_value_size 为 0
+        // 当 Get 时，value_size 为 0
+        g_kv_size = key_size + value_size + reply_value_size;
+        this->server_stats_.total_bytes += g_kv_size;
+      }
+    }
+  }
+
+private:
+  void MonitorCPUUsage(std::vector<double> &server_cpu_utilizations) 
+  {
+    while (!this->stop_flag_.load(std::memory_order_acquire)) 
+    {
+      if (!start_timing_flag_ || pause_flag_) { // not processing requests or in pause stage,
+        // Do Nothing
+      } else {
+        double utilization = calculate_cpu_utilization(last_total_time_, last_process_time_);
+        server_cpu_utilizations.push_back(utilization);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+
+  // used for record(output) stats
+  void RecordStats(Stats &source_server_stats)
+  {   
+    PerfTimer timer;
+    int record_cnt = 0;
+
+    while (record_cnt < 2) // between 'load' and 'run' stage idle time
+    {
+      while (!start_timing_flag_.load(std::memory_order_acquire)) // 等待开始（由 KV 请求触发）
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      timer.Reset(); // 开始计时，重置 timer
+      while (!pause_flag_.load(std::memory_order_acquire)) // 等待 Pause (由 Sepcial 请求触发)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      // eplased time of Load/Run
+      double eplased_time_us = timer.GetDurationUs();
+      double eplased_time_sec = timer.GetDurationSec();
+      
+      // debug stats output
+      #ifdef DEBUG
+      std::cout << "\nFlags: " << std::endl;
+      std::cout << "stop_flag_: " << stop_flag_
+                  << ", start_timing_flag_: " << start_timing_flag_
+                  << ", pause_flag_: " << pause_flag_
+                  << ", to_stop_flag_: " << to_stop_flag_
+                  << std::endl;
+      std::cout << "server_stats.cpu_utilizations: " << std::endl;
+      for (int i = 0; i < source_server_stats.cpu_utilizations.size(); i++)
+      {
+          std::cout << source_server_stats.cpu_utilizations[i] << " ";
+      }
+      std::cout << std::endl;
+      std::cout << "server_stats.total_bytes: " << source_server_stats.total_bytes << std::endl;
+      std::cout << "eplased_time_us: " << eplased_time_us << std::endl;
+      std::cout << "eplased_time_sec: " << eplased_time_sec << std::endl;
+      #endif
+
+      // calculate p90, p99, p99.9
+      double avg_latency_us;
+      double p90;
+      double p99;
+      double p999;
+      double throughput;
+      double qps;
+
+      // 计算
+      Stats server_stats(source_server_stats);
+      source_server_stats.clear();
+      if (g_enable_stats)
+      {
+        std::sort(server_stats.latencies.begin(), server_stats.latencies.end());
+        // pop head and tail
+        server_stats.latencies.erase(server_stats.latencies.begin());
+        server_stats.latencies.pop_back();
+        server_stats.total_requests -= 2;
+        server_stats.total_bytes -= (2 * g_kv_size);
+        avg_latency_us = std::accumulate(server_stats.latencies.begin(),
+                                                server_stats.latencies.end(), 0.0) / 
+                                                (server_stats.total_requests * 1000.0);
+        // avg_latency_us = server_stats.total_latencies / (server_stats.total_requests * 1000.0);
+        p90 = server_stats.latencies[server_stats.latencies.size() * 90 / 100] / 1000.0;
+        p99 = server_stats.latencies[server_stats.latencies.size() * 99 / 100] / 1000.0;
+        p999 = server_stats.latencies[server_stats.latencies.size() * 999 / 1000] / 1000.0;
+        // calculate avg cpu utilization, throughput, qps
+        throughput = server_stats.total_bytes / (1024 * 1024 * 1.0) / eplased_time_sec;
+        qps = server_stats.total_requests / 1000.0 / eplased_time_sec;   
+      }
+      
+      double avg_cpu_utilization = std::accumulate(
+                                      server_stats.cpu_utilizations.begin() + 1,
+                                      server_stats.cpu_utilizations.end() - 1, 0.0) 
+                                      / (server_stats.cpu_utilizations.size() - 2);
+
+      // 输出
+      if (record_cnt == 1) {
+        printf("\n===== Transaction Statistics: ");
+      } else {
+        printf("\n===== Load Statistics: ");
+      }
+      std::cout << this->server_address_ << std::endl;
+      if (g_enable_stats)
+      {
+        printf("Total requests: %lu\n", server_stats.total_requests.load(std::memory_order_relaxed));
+        printf("Total bytes: %lu\n", server_stats.total_bytes.load(std::memory_order_relaxed));
+        printf("Avg latency (us): %.2lf, P90 (us): %.2lf, P99 (us): %.2lf, P99.9 (us): %6.2lf\n", 
+                    avg_latency_us, p90, p99, p999);
+        printf("Eplased time (sec): %.2lf\n", eplased_time_sec);
+        printf("Throughput (MB/s): %.2lf\n", throughput);
+        printf("QPS (k): %.2lf\n", qps);
+      }
+      printf("Avg CPU utilization (percent): %.2lf\n", avg_cpu_utilization);
+
+      // 收尾
+      start_timing_flag_.store(false, std::memory_order_release); // 重置 start
+      pause_flag_.store(false, std::memory_order_release); // 重置 Pause
+      record_cnt += 1; // Load -> Run
+      
+      if (to_stop_flag_.load(std::memory_order_acquire) && (record_cnt == 2)){ // 判断是否结束
+        stop_flag_.store(true, std::memory_order_release);
+        g_shutdown_server_flag.store(true, std::memory_order_release);
+      }
+    }
+  }
+
+  // do kv-requests
+  void HandleRequest(const PerfRequest* request, PerfReply* reply)
+  {
+    rocksdb::Status s;
+    int iterations = 0;
+    int record_cnt = 0;
+    std::string value;
+    rocksdb::Iterator* iter;
+    rocksdb::WriteOptions wop;
+    // wop.sync = true;
+
+    switch (request->type())
+    {
+      case test::GET:
+        s = db_->Get(rocksdb::ReadOptions(), request->key(), &value);
+        if (!s.ok())
+        {
+          std::cerr << "Get error " << s.ToString() << std::endl;
+        }
+        reply->set_value(value);
+        reply->set_ok(s.ok());
+
+        #ifdef DEBUG_N
+        std::cout << "===== SERVER =====" << std::endl
+                  << "Get reply: " << std::endl
+                  << "    ok      = " << reply->ok() << std::endl
+                  << "    key     = " << reply->key() << std::endl
+                  << "    value   = " << reply->value() << std::endl
+                  << "    status  = " << reply->status() << std::endl
+                  << "    id      = " << reply->id() << std::endl;
+        #endif
+
+        break;
+      case test::PUT:
+        s = db_->Put(wop, request->key(), request->value());
+        if (!s.ok())
+        {
+          std::cerr << "Put error " << s.ToString() << std::endl;
+        }
+        reply->set_ok(s.ok());
+
+        #ifdef DEBUG_N
+        std::cout << "===== SERVER =====" << std::endl
+                  << "Put reply: " << std::endl
+                  << "    ok      = " << reply->ok() << std::endl
+                  << "    key     = " << reply->key() << std::endl
+                  << "    value   = " << reply->value() << std::endl
+                  << "    status  = " << reply->status() << std::endl
+                  << "    id      = " << reply->id() << std::endl;
+        #endif
+        
+        break;
+      case test::DELETE:
+        s = db_->Delete(wop, request->key());
+        if (!(s.ok() || s.IsNotFound()))
+        {
+          std::cerr << "Delete error" << s.ToString() << std::endl;
+        }
+        reply->set_ok(s.ok());
+
+        #ifdef DEBUG_N
+        std::cout << "===== SERVER =====" << std::endl
+                  << "Delete reply: " << std::endl
+                  << "    ok      = " << reply->ok() << std::endl
+                  << "    key     = " << reply->key() << std::endl
+                  << "    value   = " << reply->value() << std::endl
+                  << "    status  = " << reply->status() << std::endl
+                  << "    id      = " << reply->id() << std::endl;
+        #endif
+
+        break;
+      case test::SCAN:
+        record_cnt = request->record_cnt();
+        iter = db_->NewIterator(rocksdb::ReadOptions());
+        iter->Seek(request->key());
+        for (int i = 0; iter->Valid() && i < record_cnt; iter->Next())
+        {
+            reply->add_scanned_values(iter->value().data());
+            i++;
+        }
+        reply->set_ok(true);
+
+        #ifdef DEBUG_N
+        std::cout << "===== SERVER =====" << std::endl
+                    << "Scan reply: " << std::endl
+                    << "    ok      = " << reply->ok() << std::endl
+                    << "    key     = " << reply->key() << std::endl
+                    << "    value   = " << reply->value() << std::endl
+                    << "    status  = " << reply->status() << std::endl
+                    << "    id      = " << reply->id() << std::endl
+                    << "    scanned = " << reply->scanned_values_size() << std::endl;
+        #endif
+      
+        break;
+      default: 
+        std::cerr << "Unsupported Operation" << std::endl;
+        break;
+    }
+
+    return ;
+  }
+
+  // rocksdb related
+  std::string db_path_;                   // rocksdb path
+  rocksdb::DB *db_;                       // rocksdb instance
+
+  std::string server_address_;
+
+  std::thread cpu_monitor_;
+  uint64_t last_total_time_ = 0;
+  uint64_t last_process_time_ = 0;
+
+  /** Status Flags */
+  // shutdown server
+  std::atomic<bool> stop_flag_{false};
+  // first request of load/run will trigger this flag
+  std::atomic<bool> start_timing_flag_{false};
+  // end of load/run
+  std::atomic<bool> pause_flag_{false};
+  // is processing or not?
+  std::atomic<bool> processing_flag_{false};
+  // is going to shutdown server
+  std::atomic<bool> to_stop_flag_{false};
+
+  std::thread stats_recorder_;
+  Stats server_stats_;
+};
+
+}
+
+void RunServer(const std::string &server_addr, const std::string &db_path, bool use_rdma) 
+{
+  brpc::Server server;
+  test::PerfTestImpl perf_service(server_addr, db_path);
+  if(server.AddService(&perf_service, 
+                       brpc::SERVER_DOESNT_OWN_SERVICE) != 0)
+  {
+    std::cerr<<"Fail to add service"<<std::endl;
+    exit(-1);
+  }
+
+  brpc::ServerOptions options;
+  options.use_rdma = use_rdma;
+  butil::EndPoint point;
+  parse_point(server_addr, point);
+
+  if (server.Start(point, &options) != 0) {
+    std::cerr << "FATAL: " << __func__ << " Fail to start rpc server " << std::endl;
+    exit(-1);
+  }
+  std::cout << "Server listening on " << server_addr << std::endl;
+
+  std::thread daemon(ShutdownServer, &server);
+  // server.RunUntilAskedToQuit();
+  if (daemon.joinable()) {
+    daemon.join();
+  }
+}
+
+int main(int argc, char* argv[]) 
+{
+  if (argc != 6)
+  {
+    std::cerr << "argc: " << argc << std::endl;
+    std::cerr << "Usage: " << argv[0] 
+              << " --server_address=10.10.1.4:8001 "
+              << " --is_single=false "
+              << " --db_path=/mnt/nofdb "
+              << " --use_rdma=true "
+              << " --rdma_device=mlx5_1 \n";
+    return 0;
+  }
+  google::ParseCommandLineFlags(&argc, &argv, true);
+  
+  std::string server_address = FLAGS_server_address;
+  g_enable_stats = FLAGS_is_single; // if "is_single", enable stats. else disable stats
+  std::string db_path = FLAGS_db_path;
+  bool use_rdma = FLAGS_use_rdma;
+  
+  std::cout << "Enable statistics: " << g_enable_stats << std::endl;
+  RunServer(server_address, db_path, use_rdma);
+  return 0;
+}

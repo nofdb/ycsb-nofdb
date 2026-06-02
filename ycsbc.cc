@@ -1,0 +1,562 @@
+//
+//  ycsbc.cc
+//  YCSB-C
+//
+//  Created by Jinglei Ren on 12/19/14.
+//  Copyright (c) 2014 Jinglei Ren <jinglei@ren.systems>.
+//
+
+#include <cstring>
+#include <string>
+#include <iostream>
+#include <vector>
+#include <future>
+#include <memory>
+#include <thread>
+#include <fstream>
+#include <thread>
+#include <atomic>
+#include <gflags/gflags.h>
+#include <glog/logging.h>
+#include "core/utils.h"
+#include "core/timer.h"
+#include "core/client.h"
+#include "core/core_workload.h"
+#include "core/histogram.h"
+#include "db/db_factory.h"
+#include "core/twitter_trace_workload.h"
+
+using namespace std;
+
+static std::string g_export_file;
+
+void UsageMessage(const char *command);
+bool StrStartWith(const char *str, const char *pre);
+string ParseCommandLine(int argc, const char *argv[], utils::Properties &props);
+
+void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_records, 
+                atomic<bool>& record_stop_flag, bool is_loading) {
+  // 将 qps_print 结果输出到文件中
+  // 直接生成在 YCSB 目录下
+  std::ios::openmode open_mode = is_loading ? std::ios::out : (std::ios::out | std::ios::app);
+  std::string title = is_loading ? "Load Stage QPS: " : "Transaction Stage QPS: ";
+
+  std::ofstream qps_fout("qps_output.log", open_mode);
+  if (!qps_fout)
+  {
+    std::cerr << "Cannot open qps_output.log" << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  qps_fout << title << std::endl;
+
+  while(false == record_stop_flag.load()){
+    this_thread::sleep_for(chrono::seconds(1)); // 每 1s 统计一次
+    int total_count = 0;
+    for(auto qps_record: qps_records) {
+      total_count += qps_record->exchange(0, std::memory_order_relaxed); // 原子地读取当前值并重置为0
+    }
+    results.emplace_back(total_count);
+    qps_fout << total_count << std::endl;
+  }
+  // close filestream automatically
+}
+
+size_t DelegateClient(ycsbc::DB *db, ycsbc::CoreWorkload *wl, const size_t num_ops,
+    bool is_loading, shared_ptr<Histogram> hist,shared_ptr<Histogram> hist_read, shared_ptr<Histogram> hist_write, 
+    shared_ptr<atomic<int>> qps_record, size_t thread_id) {
+  db->Init();
+  ycsbc::Client client(*db, wl);
+  size_t oks = 0;
+  utils::Timer timer;
+  for (size_t i = 0; i < num_ops; ++i) {
+    ycsbc::Operation op;
+    timer.Reset();
+    if (is_loading) {
+      oks += client.DoInsert(thread_id);
+    } else {
+      oks += client.DoTransaction(op, thread_id);
+    }
+    double duration = timer.GetDurationUs();
+    hist->Add(duration);
+    if (hist_read && hist_write)
+    {
+      switch (op)
+      {
+        case ycsbc::READ:
+          hist_read->Add(duration);
+          break;
+        case ycsbc::UPDATE:
+        case ycsbc::INSERT:
+          hist_write->Add(duration);
+          break;
+      }
+    }
+#ifdef QPS_RECORD
+  if (qps_record)
+    qps_record->fetch_add(1, std::memory_order_relaxed);
+#endif 
+    // 每 1M 打印一次（每个 client 线程）
+    if (oks % 1000000 == 0)
+      std::cout << "oks: " << oks << std::endl;
+  }
+  // db->Close();
+  return oks;
+}
+
+int main(const int argc, const char *argv[]) {
+#ifdef TWITTER_TRACE
+  YCSB_C_LOG_INFO("TWITTER_TRACE mode is enabled");
+#endif
+  utils::Properties props;
+  string file_name = ParseCommandLine(argc, argv, props);
+
+  google::InitGoogleLogging(argv[0]);
+
+  ycsbc::DB *db = ycsbc::DBFactory::CreateDB(props);
+  if (!db) {
+    cout << "Unknown database name " << props["dbname"] << endl;
+    exit(0);
+  }
+
+  const int num_threads = stoi(props.GetProperty("threadcount", "1"));
+  
+  ycsbc::CoreWorkload *wl = nullptr;
+#ifdef TWITTER_TRACE
+  wl = new ycsbc::TwitterTraceWorkload((size_t)num_threads);
+#else
+  wl = new ycsbc::CoreWorkload();
+#endif
+  wl->Init(props);
+
+#ifdef QPS_RECORD
+  std::cout << "QPS record is enabled" << std::endl;
+#endif
+#ifdef RPC_REPLICA
+  std::cout << "Using RPC to make replicas" << std::endl;
+#endif
+#ifdef CHECK_ALIVE
+  std::cout << "Check alive is enabled" << std::endl;
+#endif
+
+  // print some infos
+#ifdef TWITTER_TRACE
+  std::cout << "recordcount: " << ((ycsbc::TwitterTraceWorkload*)wl)->GetRecordCount() << std::endl;
+  std::cout << "operationcount: " << ((ycsbc::TwitterTraceWorkload*)wl)->GetOperationCount() << std::endl;
+#else
+  std::cout << "fieldcount: " << props.GetProperty(ycsbc::CoreWorkload::FIELD_COUNT_PROPERTY, ycsbc::CoreWorkload::FIELD_COUNT_DEFAULT) << std::endl;
+  std::cout << "fieldlength: " << props.GetProperty(ycsbc::CoreWorkload::FIELD_LENGTH_PROPERTY, ycsbc::CoreWorkload::FIELD_LENGTH_DEFAULT) << std::endl;
+  std::cout << "zero_padding: " << props.GetProperty(ycsbc::CoreWorkload::ZERO_PADDING_PROPERTY, ycsbc::CoreWorkload::ZERO_PADDING_DEFAULT) << std::endl;
+  std::cout << "recordcount: " << props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY) << std::endl;
+  std::cout << "operationcount: " << props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY) << std::endl;
+  std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
+#endif
+
+  vector<shared_ptr<Histogram>> hists;
+  vector<shared_ptr<atomic<int>>> qps_records;
+  // Loads data
+#ifdef QPS_RECORD
+  vector<int> qps_results;  // 存储每秒的QPS记录
+  atomic<bool> record_stop_flag(false);
+  thread qps_thread_load(RecordQPS, ref(qps_results), ref(qps_records), ref(record_stop_flag), true);
+#endif
+
+  utils::Timer timer;
+  timer.Reset();
+  vector<future<size_t>> actual_ops;
+  size_t total_ops;
+#ifdef TWITTER_TRACE
+  total_ops = ((ycsbc::TwitterTraceWorkload*)wl)->GetRecordCount();
+#else
+  total_ops = std::stoul(props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY));
+#endif
+  for (int i = 0; i < num_threads; ++i) {
+    auto hist = make_shared<Histogram>();
+    auto qps_record = make_shared<atomic<int>>();
+    hist->Clear();
+    hists.emplace_back(hist);
+    qps_records.emplace_back(qps_record);
+    // 传入 thread_id
+    actual_ops.emplace_back(async(launch::async,
+        DelegateClient, db, wl, total_ops / num_threads, true, hist, nullptr, nullptr, qps_record, static_cast<size_t>(i)));
+  }
+  assert(actual_ops.size() == (size_t)num_threads);
+
+  size_t sum = 0;
+  for (auto &n : actual_ops) {
+    assert(n.valid());
+    sum += n.get();
+  }
+  double duration = timer.GetDurationMs();
+  // Send Special Command
+  db->Special("PAUSE");
+
+#ifdef QPS_RECORD
+  record_stop_flag.store(true); // 通知QPS记录线程退出
+  if (qps_thread_load.joinable()) { // 等待QPS记录线程完成
+      qps_thread_load.join();
+  }
+#endif
+
+  for (int i = 1; i < num_threads; i++) {
+    hists[0]->Merge(*hists[i]);
+  }
+#ifdef RPC_REPLICA
+  // 获取 Connection 保存的的延迟信息
+  size_t total_requests = db->GetTotalRequests();
+  auto total_latencies_pair = db->GetTotalLatenciesPair();
+  uint64_t total_send_latencies = total_latencies_pair.first;
+  uint64_t total_receive_latencies = total_latencies_pair.second;
+  // assert(total_requests == total_ops);
+  double avg_send_latency_us = total_send_latencies / total_requests * 1.0;
+  double avg_receive_latency_us = total_receive_latencies / total_requests * 1.0;
+#endif
+  // 如果开启了文件流
+  if (g_export_file.size())
+  {
+    std::ofstream fout(g_export_file);
+    if (!fout)
+    {
+      std::cerr << "Cannot open export file!" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    fout << "\n" << props["dbname"] << '\t' << file_name << '\t' << num_threads << '\n';
+    fout << "# Load duration (sec): " << duration / 1000.0 << endl;
+    fout << "# Loading records:\t" << sum << endl;
+    fout << "# Load throughput (KOPS): ";
+    fout << total_ops / duration << endl;
+    fout << hists[0]->ToString() << endl;
+    fout << endl;
+#ifdef RPC_REPLICA
+    fout << "---------- RPC REPLICA STATISTICS -----------" << endl;
+    fout << "Avg send latency (us):\t" << avg_send_latency_us << endl;
+    fout << "Avg receive latency (us):\t" << avg_receive_latency_us << endl;
+    fout << endl;
+#endif
+  } // close filestream automatically
+  else
+  {
+    cout << "\n" << props["dbname"] << '\t' << file_name << '\t' << num_threads << '\n';
+    cout << "# Load duration (sec): " << duration / 1000.0 << endl;
+    cout << "# Loading records:\t" << sum << endl;
+    cout << "# Load throughput (KOPS): ";
+    cout << total_ops / duration << endl;
+    cout << hists[0]->ToString() << endl;
+    cout << endl;
+#ifdef RPC_REPLICA
+    cout << "---------- RPC REPLICA STATISTICS -----------" << endl;
+    cout << "Avg send latency (us):\t" << avg_send_latency_us << endl;
+    cout << "Avg receive latency (us):\t" << avg_receive_latency_us << endl;
+    cout << endl;
+#endif
+  }
+
+  // Load 与 Run 之间停 30 秒
+  std::cout << "Waiting 30s before performing transactions......" << std::endl;
+  // std::cout << "Skipped Load Stage, waiting 30s......" << std::endl;
+  std::this_thread::sleep_for(std::chrono::seconds(30));
+  std::cout << "Starting performing transactions......" << std::endl << std::endl;
+
+  // Peforms transactions
+  hists.clear();
+  actual_ops.clear();
+#ifdef TWITTER_TRACE
+  total_ops = ((ycsbc::TwitterTraceWorkload*)wl)->GetOperationCount();
+  // 使 Reader 迭代器归位
+  ((ycsbc::TwitterTraceWorkload*)wl)->ResetIterator();
+#else
+  total_ops = std::stoul(props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY));
+#endif
+  vector<shared_ptr<Histogram>> hists_read;
+  vector<shared_ptr<Histogram>> hists_write;
+
+  qps_records.clear();
+#ifdef QPS_RECORD
+  qps_results.clear();
+  record_stop_flag.store(false);
+  thread qps_thread_run(RecordQPS, ref(qps_results), ref(qps_records), ref(record_stop_flag), false);
+#endif
+
+  timer.Reset();
+  for (int i = 0; i < num_threads; ++i) {
+    auto qps_record = make_shared<atomic<int>>();
+    auto hist = make_shared<Histogram>();
+    hist->Clear();
+    hists.emplace_back(hist);
+    auto hist_read = make_shared<Histogram>();
+    hist_read->Clear();
+    hists_read.emplace_back(hist_read);
+    auto hist_write = make_shared<Histogram>();
+    hist_write->Clear();
+    hists_write.emplace_back(hist_write);
+    qps_records.emplace_back(qps_record);
+    actual_ops.emplace_back(async(launch::async,
+        DelegateClient, db, wl, total_ops / num_threads, false, hist, hist_read, hist_write, qps_record, static_cast<size_t>(i)));
+  }
+  assert(actual_ops.size() == (size_t)num_threads);
+
+  sum = 0;
+  for (auto &n : actual_ops) {
+    assert(n.valid());
+    sum += n.get();
+  }
+  duration = timer.GetDurationMs();
+  // Send Special Command
+  db->Special("STOP");
+
+#ifdef QPS_RECORD
+  record_stop_flag.store(true); // 通知QPS记录线程退出
+  if (qps_thread_run.joinable()) { // 等待QPS记录线程完成
+      qps_thread_run.join();
+  }
+#endif
+
+  for (int i = 1; i < num_threads; i++) {
+    hists[0]->Merge(*hists[i]);
+  }
+  for (int i = 1; i < num_threads; i++) {
+    hists_read[0]->Merge(*hists_read[i]);
+  }
+  for (int i = 1; i < num_threads; i++) {
+    hists_write[0]->Merge(*hists_write[i]);
+  }
+  // 如果开启了文件流
+  if (g_export_file.size())
+  {
+    std::ofstream fout(g_export_file, std::ios::app);
+    if (!fout)
+    {
+      std::cerr << "Cannot open export file!" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    fout << "# Run duration (sec): " << duration / 1000.0 << endl;
+    fout << "# Run operations:\t" << sum << endl;
+    fout << "# Run throughput (KOPS): ";
+    fout << total_ops / duration << endl;
+    fout << hists[0]->ToString() << endl;
+    fout << "Read info: " << endl;
+    fout << hists_read[0]->ToString() << endl;
+    fout << "Write info: " << endl;
+    fout << hists_write[0]->ToString() << endl;
+    fout << endl;
+  } // close filestream automatically
+  else
+  {
+  cout << "# Run duration (sec): " << duration / 1000.0 << endl;
+  cout << "# Run operations:\t" << sum << endl;
+  cout << "# Run throughput (KOPS): ";
+  cout << total_ops / duration << endl;
+  cout << hists[0]->ToString() << endl;
+    cout << "Read info: " << endl;
+    cout << hists_read[0]->ToString() << endl;
+    cout << "Write info: " << endl;
+    cout << hists_write[0]->ToString() << endl;
+  }
+
+  google::ShutdownGoogleLogging();
+  delete db;
+}
+
+string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) {
+  int argindex = 1;
+  string filename;
+  string twitter_trace;
+  while (argindex < argc && StrStartWith(argv[argindex], "-")) {
+    if (strcmp(argv[argindex], "-threads") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      props.SetProperty("threadcount", argv[argindex]);
+      argindex++;
+    } else if (strcmp(argv[argindex], "-twitter_file") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      twitter_trace.assign(argv[argindex]);
+      props.SetProperty("tracefile", argv[argindex]);
+      argindex++;
+    } else if (strcmp(argv[argindex], "-db") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      props.SetProperty("dbname", argv[argindex]);
+      argindex++;
+    }
+    // 添加 server 参数
+    else if (strcmp(argv[argindex], "-server") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("server", argv[argindex]);
+        argindex++;
+    }
+    // 添加 fieldlength 参数
+    else if (strcmp(argv[argindex], "-fieldlength") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("fieldlength", argv[argindex]);
+        argindex++;
+    }
+    // 添加 fieldcount 参数
+    else if (strcmp(argv[argindex], "-fieldcount") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("fieldcount", argv[argindex]);
+        argindex++;
+    }
+    // 添加 recordcount 参数
+    else if (strcmp(argv[argindex], "-recordcount") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("recordcount", argv[argindex]);
+        argindex++;
+    }
+    // 添加 operationcount 参数
+    else if (strcmp(argv[argindex], "-operationcount") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("operationcount", argv[argindex]);
+        argindex++;
+    }
+    // 添加 requestdistribution 参数
+    else if (strcmp(argv[argindex], "-requestdistribution") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("requestdistribution", argv[argindex]);
+        argindex++;
+    }
+    // 添加 rdma_device 参数
+    else if (strcmp(argv[argindex], "-rdma_device") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("rdma_device", argv[argindex]);
+        argindex++;
+    }
+    // 添加 exportfile 参数
+    else if (strcmp(argv[argindex], "-exportfile") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        g_export_file = std::string(argv[argindex]);
+        argindex++;
+    }
+    else if (strcmp(argv[argindex], "-host") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      props.SetProperty("host", argv[argindex]);
+      argindex++;
+    } else if (strcmp(argv[argindex], "-port") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      props.SetProperty("port", argv[argindex]);
+      argindex++;
+    } else if (strcmp(argv[argindex], "-slaves") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      props.SetProperty("slaves", argv[argindex]);
+      argindex++;
+    } else if (strcmp(argv[argindex], "-P") == 0) {
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      filename.assign(argv[argindex]);
+      if(!twitter_trace.empty()){
+        filename.append("_").append(twitter_trace);
+      }
+      ifstream input(argv[argindex]);
+      try {
+        props.Load(input);
+      } catch (const string &message) {
+        cout << message << endl;
+        exit(0);
+      }
+      input.close();
+      argindex++;
+    } else {
+      cout << "Unknown option '" << argv[argindex] << "'" << endl;
+      exit(0);
+    }
+  }
+
+  if (argindex == 1 || argindex != argc) {
+    UsageMessage(argv[0]);
+    exit(0);
+  }
+
+  return filename;
+}
+
+void UsageMessage(const char *command) {
+  cout << "Usage: " << command << " [options]" << endl;
+  cout << "Options:" << endl;
+  cout << "  -threads n: execute using n threads (default: 1)" << endl;
+  cout << "  -db dbname: specify the name of the DB to use (default: basic)" << endl;
+  cout << "  -server server: (Deprecated) specify the server address, e.g. 127.0.0.1:50051" << endl;
+  cout << "  -P propertyfile: load properties from the given file. Multiple files can" << endl;
+  cout << "                   be specified, and will be processed in the order specified" << endl;
+  cout << "  Be sure that the two following args are after the \'-P\'" << endl;
+  cout << "  -fieldlength: specify the fieldlength, cover the attribute in workload file" << endl;
+  cout << "  -recordcount: specify the recordcount, cover the attribute in workload file" << endl;
+  cout << "  -operationcount: specify the operationcount, cover the attribute in workload file" << endl;
+  cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
+  cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
+}
+
+inline bool StrStartWith(const char *str, const char *pre) {
+  return strncmp(str, pre, strlen(pre)) == 0;
+}
+
