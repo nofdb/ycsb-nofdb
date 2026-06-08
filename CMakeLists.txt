@@ -3,7 +3,26 @@ cmake_minimum_required(VERSION 3.14)
 project(ycsb CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+get_filename_component(NOFDB_DEFAULT_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+set(NOFDB_ROOT "${NOFDB_DEFAULT_ROOT}" CACHE PATH "NoFDB superproject root")
+set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional install prefix for NoFDB dependencies")
+
+if(NOT EXISTS "${NOFDB_ROOT}/src/rpc/brpc/CMakeLists.txt")
+    message(FATAL_ERROR
+        "NOFDB_ROOT must point to the NoFDB superproject. "
+        "Expected '${NOFDB_ROOT}/src/rpc/brpc/CMakeLists.txt' to exist.")
+endif()
+
+function(ycsb_require_found variable description)
+    if(NOT DEFINED ${variable} OR "${${variable}}" STREQUAL "" OR "${${variable}}" MATCHES "-NOTFOUND$")
+        message(FATAL_ERROR
+            "Missing ${description}. Install CloudLab dependencies first or set "
+            "NOFDB_DEPS_PREFIX/CMAKE_PREFIX_PATH explicitly. ${variable}='${${variable}}'")
+    endif()
+endfunction()
 
 # DEBUG mode
 # 一些信息内容输出
@@ -46,68 +65,48 @@ message(STATUS "*** TWITTER_TRACE: ${TWITTER_TRACE}")
 
 find_package(Threads REQUIRED)
 
-# find TBB
-find_package(TBB REQUIRED)
-message(STATUS "Using TBB ${TBB_VERSION}")
+find_package(TBB QUIET)
+if(NOT TARGET TBB::tbb)
+    find_path(TBB_INCLUDE_DIR
+        NAMES tbb/concurrent_hash_map.h
+        HINTS "${NOFDB_DEPS_PREFIX}/include")
+    ycsb_require_found(TBB_INCLUDE_DIR "TBB headers")
 
-# find Protobuf installation
-include(FindProtobuf)
+    find_library(TBB_LIBRARY
+        NAMES tbb
+        HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(TBB_LIBRARY "TBB library")
 
-# Proto file
-protobuf_generate_cpp(PROTO_SRC PROTO_HEADER "${CMAKE_SOURCE_DIR}/../rpc_brpc/proto/db.proto")
+    add_library(TBB::tbb UNKNOWN IMPORTED)
+    set_target_properties(TBB::tbb PROPERTIES
+        IMPORTED_LOCATION "${TBB_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${TBB_INCLUDE_DIR}")
+endif()
 
-# find brpc installation
-find_library(GLOG_LIB NAMES glog REQUIRED)
-find_library(BRPC_LIB NAMES brpc REQUIRED)
-find_library(GFLAGS_LIBRARY NAMES gflags REQUIRED)
-find_library(LEVELDB_LIB NAMES leveldb REQUIRED)
-find_library(EVENT_LIB NAMES event REQUIRED)
+set(NOFDB_BRPC_BUILD_SERVERS OFF CACHE BOOL "Build NoFDB brpc server binaries" FORCE)
+if(NOT TARGET nofdb_brpc_client)
+    add_subdirectory("${NOFDB_ROOT}/src/rpc/brpc" "${CMAKE_BINARY_DIR}/nofdb_brpc")
+endif()
 
-set(BRPC_DYNAMIC_LIB
-    ${CMAKE_THREAD_LIBS_INIT}
-    ${GFLAGS_LIBRARY}
-    ${PROTOBUF_LIBRARIES}
-    ${LEVELDB_LIB}
-    ${OPENSSL_CRYPTO_LIBRARY}
-    ${OPENSSL_SSL_LIBRARY}
-    ${GLOG_LIB}
-    ${EVENT_LIB}
-    dl
-    )
+set(YCSB_SOURCES
+    db/db_factory.cc
+    db/hashtable_db.cc
+    db/nofdb_db.cc
+    core/core_workload.cc
+    core/histogram.cc
+    core/twitter_trace_workload.cc
+    modules/twitter_trace_reader.cc
+)
 
-# ycsb 根目录作为 include 起始路径
-set(YCSB_INCLUDE_DIR
-    ${CMAKE_SOURCE_DIR})
-set(NOFDB_INCLUDE_DIRS
-    ${CMAKE_SOURCE_DIR}/../rpc_brpc/include
-    ${CMAKE_SOURCE_DIR}/../monitor/include
-    ${CMAKE_SOURCE_DIR}/../rocksdb)
+add_executable(ycsb ycsbc.cc ${YCSB_SOURCES})
 
-# 指定包含目录
-include_directories(
-    ${CMAKE_CURRENT_BINARY_DIR}
-    ${ROCKSDB_INCLUDE_DIR}
-    ${NOFDB_INCLUDE_DIRS}
-    ${YCSB_INCLUDE_DIR})
-message(STATUS "INCLUDE_DIRS: ${CMAKE_CURRENT_BINARY_DIR} ${ROCKSDB_INCLUDE_DIR} ${NOFDB_INCLUDE_DIRS} ${YCSB_INCLUDE_DIR}")
-
-# 递归获取源文件
-file(GLOB_RECURSE SOURCES
-    ${CMAKE_SOURCE_DIR}/db/*.cc
-    ${CMAKE_SOURCE_DIR}/lib/*.cc
-    ${CMAKE_SOURCE_DIR}/core/*.cc
-    ${CMAKE_SOURCE_DIR}/modules/*.cc)
-
-add_executable(ycsb ${CMAKE_SOURCE_DIR}/ycsbc.cc 
-                    ${SOURCES}
-                    ${CMAKE_SOURCE_DIR}/../rpc_brpc/src/nofdb_client.cc
-                    ${CMAKE_SOURCE_DIR}/../rpc_brpc/src/nofdb_connection.cc
-                    ${CMAKE_SOURCE_DIR}/../monitor/src/nofdb_monitor_brpc.cc
-                    ${PROTO_SRC} ${PROTO_HEADER})
+target_include_directories(ycsb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 target_link_libraries(ycsb
+    PRIVATE
         TBB::tbb
-        ${BRPC_LIB}
-        ${BRPC_DYNAMIC_LIB}
-        -lpthread -ldl -lrt -lsnappy -lgflags -lz -lbz2 -llz4 -lzstd
-        -lssl -lcrypto)
+        nofdb_brpc_client
+)
+
+message(STATUS "NOFDB_ROOT: ${NOFDB_ROOT}")
+message(STATUS "NOFDB_DEPS_PREFIX: ${NOFDB_DEPS_PREFIX}")

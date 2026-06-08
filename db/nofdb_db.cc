@@ -1,5 +1,5 @@
 #include "nofdb_db.h"
-#include "../../rpc/include/rpc_utils.h"
+#include "rpc_utils.h"
 #include <vector>
 #include <sstream>
 #include <regex>

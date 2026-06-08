@@ -9,8 +9,8 @@
 #include <cstdint>
 #include <memory>
 
-#include "../../rocksdb/db/nofdb/nofdb_config_default.h"
-#include "../../rpc_brpc/include/nofdb_client.h"
+#include "db/nofdb/nofdb_config_default.h"
+#include "nofdb_client.h"
 
 namespace ycsbc
 {

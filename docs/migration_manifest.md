@@ -26,13 +26,17 @@ dependency becomes a standalone harness.
 - `nofdb_legacy/baseline/ycsb/`: gRPC baseline YCSB.
 - Large traces and generated results.
 
-## Known Cleanup Items
+## Build Cleanup Status
 
-1. Root `CMakeLists.txt` still references `../rpc_brpc`, `../monitor`, and `../rocksdb`.
-   Replace those with imported NoFDB targets after `src/rpc/brpc` is migrated.
-2. `db/nofdb_db.cc` includes a legacy path to `../../rpc/include/rpc_utils.h`;
-   this should point to the brpc utility header or be removed if unused.
-3. Merge backend registration into one `db/db_factory.cc` after the build target
-   split is decided.
-4. Keep YCSB workload specs here, but keep large Twitter trace data under the
+1. Root `CMakeLists.txt` now consumes the NoFDB superproject through
+   `NOFDB_ROOT` and links the exported `nofdb_brpc_client` target.
+2. Active NoFDB bRPC backend sources include `nofdb_client.h`, `rpc_utils.h`,
+   and `db/nofdb/nofdb_config_default.h` through target include paths instead
+   of legacy relative paths.
+3. Direct and bRPC baseline backend snapshots remain in `db/merged_backends/`,
+   but they are not compiled by the default `ycsb` target until their build
+   targets are split explicitly.
+4. Merge backend registration into one `db/db_factory.cc` after the optional
+   backend target split is decided.
+5. Keep YCSB workload specs here, but keep large Twitter trace data under the
    NoFDB main repository's `data/` hierarchy.

@@ -20,24 +20,25 @@ backend split needed by the refactor.
 - `db/merged_backends/brpc_baseline/`: bRPC RocksDB and TLKV cache baseline backends.
 - `legacy_sources/`: unmodified source snapshots for comparison during cleanup.
 
-The current root `CMakeLists.txt` is still the legacy bRPC build. It directly
-references NoFDB source paths outside this repository, which will be replaced
-by linking against NoFDB's exported bRPC client library in the next cleanup
-step.
+The root `CMakeLists.txt` consumes the NoFDB superproject through `NOFDB_ROOT`
+and links the exported `nofdb_brpc_client` target. It no longer directly
+compiles NoFDB RPC or monitor sources.
 
 ## Quick Start
 
 To build YCSB-C on Ubuntu, for example:
 
-```
-$ sudo apt-get install libtbb-dev
-$ make
+```bash
+cmake -S deps/ycsb-nofdb -B build/ycsb \
+  -DNOFDB_ROOT=$PWD \
+  -DNOFDB_DEPS_PREFIX=<cloudlab-install-prefix>
+cmake --build build/ycsb
 ```
 
 Run Workload A with a [TBB](https://www.threadingbuildingblocks.org)-based
 implementation of the database, for example:
 
-```
+```bash
 ./ycsbc -db tbb_rand -threads 4 -P workloads/workloada.spec
 ```
 
