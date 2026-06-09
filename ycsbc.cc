@@ -6,6 +6,7 @@
 //  Copyright (c) 2014 Jinglei Ren <jinglei@ren.systems>.
 //
 
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <iostream>
@@ -36,6 +37,7 @@ static std::string g_export_file;
 void UsageMessage(const char *command);
 bool StrStartWith(const char *str, const char *pre);
 string ParseCommandLine(int argc, const char *argv[], utils::Properties &props);
+bool ParseBoolProperty(const utils::Properties &props, const std::string &key, bool default_value);
 
 void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_records, 
                 atomic<bool>& record_stop_flag, bool is_loading) {
@@ -144,6 +146,29 @@ size_t DelegateClientForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
   return oks;
 }
 
+size_t DelegateLoadForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
+    const std::chrono::steady_clock::time_point deadline,
+    shared_ptr<Histogram> hist, shared_ptr<atomic<int>> qps_record,
+    size_t thread_id) {
+  db->Init();
+  ycsbc::Client client(*db, wl);
+  size_t oks = 0;
+  utils::Timer timer;
+  while (std::chrono::steady_clock::now() < deadline) {
+    timer.Reset();
+    oks += client.DoInsert(thread_id);
+    double duration = timer.GetDurationUs();
+    hist->Add(duration);
+#ifdef QPS_RECORD
+    if (qps_record)
+      qps_record->fetch_add(1, std::memory_order_relaxed);
+#endif
+    if (oks % 1000000 == 0)
+      std::cout << "oks: " << oks << std::endl;
+  }
+  return oks;
+}
+
 int main(const int argc, const char *argv[]) {
 #ifdef TWITTER_TRACE
   YCSB_C_LOG_INFO("TWITTER_TRACE mode is enabled");
@@ -191,6 +216,8 @@ int main(const int argc, const char *argv[]) {
   std::cout << "zero_padding: " << props.GetProperty(ycsbc::CoreWorkload::ZERO_PADDING_PROPERTY, ycsbc::CoreWorkload::ZERO_PADDING_DEFAULT) << std::endl;
   std::cout << "recordcount: " << props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY) << std::endl;
   std::cout << "operationcount: " << props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY) << std::endl;
+  std::cout << "load_seconds: " << props.GetProperty("load_seconds", "0") << std::endl;
+  std::cout << "load_only: " << props.GetProperty("load_only", "false") << std::endl;
   std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
   std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
 #endif
@@ -213,6 +240,9 @@ int main(const int argc, const char *argv[]) {
 #else
   total_ops = std::stoul(props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY));
 #endif
+  const size_t load_seconds = std::stoul(props.GetProperty("load_seconds", "0"));
+  const bool load_only = ParseBoolProperty(props, "load_only", false);
+  auto load_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(load_seconds);
   for (int i = 0; i < num_threads; ++i) {
     auto hist = make_shared<Histogram>();
     auto qps_record = make_shared<atomic<int>>(0);
@@ -220,8 +250,15 @@ int main(const int argc, const char *argv[]) {
     hists.emplace_back(hist);
     qps_records.emplace_back(qps_record);
     // 传入 thread_id
-    actual_ops.emplace_back(async(launch::async,
-        DelegateClient, db, wl, total_ops / num_threads, true, hist, nullptr, nullptr, qps_record, static_cast<size_t>(i)));
+    if (load_seconds > 0) {
+      actual_ops.emplace_back(async(launch::async,
+          DelegateLoadForDuration, db, wl, load_deadline, hist, qps_record,
+          static_cast<size_t>(i)));
+    } else {
+      actual_ops.emplace_back(async(launch::async,
+          DelegateClient, db, wl, total_ops / num_threads, true, hist, nullptr,
+          nullptr, qps_record, static_cast<size_t>(i)));
+    }
   }
   assert(actual_ops.size() == (size_t)num_threads);
 
@@ -266,6 +303,7 @@ int main(const int argc, const char *argv[]) {
     fout << "\n" << props["dbname"] << '\t' << file_name << '\t' << num_threads << '\n';
     fout << "# Load duration (sec): " << duration / 1000.0 << endl;
     fout << "# Loading records:\t" << sum << endl;
+    fout << "# Load target duration (sec): " << load_seconds << endl;
     fout << "# Load throughput (KOPS): ";
     fout << sum / duration << endl;
     fout << hists[0]->ToString() << endl;
@@ -282,6 +320,7 @@ int main(const int argc, const char *argv[]) {
     cout << "\n" << props["dbname"] << '\t' << file_name << '\t' << num_threads << '\n';
     cout << "# Load duration (sec): " << duration / 1000.0 << endl;
     cout << "# Loading records:\t" << sum << endl;
+    cout << "# Load target duration (sec): " << load_seconds << endl;
     cout << "# Load throughput (KOPS): ";
     cout << sum / duration << endl;
     cout << hists[0]->ToString() << endl;
@@ -292,6 +331,14 @@ int main(const int argc, const char *argv[]) {
     cout << "Avg receive latency (us):\t" << avg_receive_latency_us << endl;
     cout << endl;
 #endif
+  }
+
+  if (load_only) {
+#ifdef YCSB_USE_GLOG
+    google::ShutdownGoogleLogging();
+#endif
+    delete db;
+    return 0;
   }
 
   // Load 与 Run 之间停 30 秒
@@ -412,6 +459,7 @@ int main(const int argc, const char *argv[]) {
   google::ShutdownGoogleLogging();
 #endif
   delete db;
+  return 0;
 }
 
 string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) {
@@ -515,6 +563,30 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
             exit(0);
         }
         props.SetProperty("runtime_seconds", argv[argindex]);
+        argindex++;
+    }
+    // 添加 load_seconds 参数；大于 0 时 load 阶段按时长结束
+    else if (strcmp(argv[argindex], "-load_seconds") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("load_seconds", argv[argindex]);
+        argindex++;
+    }
+    // 添加 load_only 参数；true 时只执行 load 阶段，不进入 run 阶段
+    else if (strcmp(argv[argindex], "-load_only") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("load_only", argv[argindex]);
         argindex++;
     }
     // 添加 requestdistribution 参数
@@ -634,10 +706,29 @@ void UsageMessage(const char *command) {
   cout << "  -fieldlength: specify the fieldlength, cover the attribute in workload file" << endl;
   cout << "  -recordcount: specify the recordcount, cover the attribute in workload file" << endl;
   cout << "  -operationcount: specify the operationcount, cover the attribute in workload file" << endl;
+  cout << "  -load_seconds: load records for n seconds when n > 0" << endl;
+  cout << "  -load_only: true or false; skip transaction run stage when true" << endl;
   cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
   cout << "  -use_rdma: true or false for bRPC channel RDMA transport" << endl;
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
+}
+
+bool ParseBoolProperty(const utils::Properties &props, const std::string &key, bool default_value) {
+  std::string value = props.GetProperty(key, default_value ? "true" : "false");
+  for (char &ch : value) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+
+  if (value == "1" || value == "true" || value == "yes" || value == "on") {
+    return true;
+  }
+  if (value == "0" || value == "false" || value == "no" || value == "off") {
+    return false;
+  }
+
+  std::cerr << "Invalid boolean value for " << key << ": " << value << std::endl;
+  exit(EXIT_FAILURE);
 }
 
 inline bool StrStartWith(const char *str, const char *pre) {
