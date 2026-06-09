@@ -5,11 +5,18 @@ db_names=("single_nofdb")
 trap 'kill $(jobs -p)' SIGINT
 
 home_path="/users/icewater/setups"
-nofdb_nvme=nvme0n1
-spdk_dir=~/setups/spdk-24.05.x
+nofdb_nvme="${NOFDB_TEST_NVME:-}"
+nofdb_repo="${NOFDB_REPO_ROOT:-${NOFDB_EVAL_REMOTE_REPO:-${HOME}/setups/NoFDB}}"
+spdk_common="${NOFDB_EVAL_SPDK_COMMON_SH:-${nofdb_repo}/setup/evaluation/spdk/spdk_common.sh}"
+# shellcheck source=/dev/null
+source "$spdk_common"
+spdk_dir="$(nofdb_spdk_root)"
+nofdb_nvme="$(nofdb_spdk_target_namespace "$nofdb_nvme")"
 ycsb_dir=~/setups/nofdb/ycsb_without_rpc
 scripts_path=${ycsb_dir}/scripts
 twitter_trace_path="${home_path}/twitter_trace"
+
+spdk_target_bdf="$(nofdb_spdk_resolve_target_bdf "/dev/${nofdb_nvme}" 2>/dev/null || true)"
 
 workload_dir=workloads
 
@@ -33,9 +40,13 @@ rm $output_file
 
 function clean_spdk_env() {
   cd $spdk_dir
-  sudo ./scripts/rpc.py spdk_kill_instance SIGINT
+  nofdb_spdk_kill_target "$spdk_dir"
   sleep 3
-  sudo ./scripts/setup.sh reset
+  if [[ -n "$spdk_target_bdf" ]]; then
+    nofdb_spdk_reset_device "$spdk_dir" "$spdk_target_bdf"
+  else
+    echo "skip SPDK reset: cannot resolve BDF for /dev/${nofdb_nvme}"
+  fi
   sleep 3
 }
 

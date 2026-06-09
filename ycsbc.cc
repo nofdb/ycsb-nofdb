@@ -10,6 +10,7 @@
 #include <string>
 #include <iostream>
 #include <vector>
+#include <chrono>
 #include <future>
 #include <memory>
 #include <thread>
@@ -17,7 +18,9 @@
 #include <thread>
 #include <atomic>
 #include <gflags/gflags.h>
+#ifdef YCSB_USE_GLOG
 #include <glog/logging.h>
+#endif
 #include "core/utils.h"
 #include "core/timer.h"
 #include "core/client.h"
@@ -103,6 +106,44 @@ size_t DelegateClient(ycsbc::DB *db, ycsbc::CoreWorkload *wl, const size_t num_o
   return oks;
 }
 
+size_t DelegateClientForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
+    const std::chrono::steady_clock::time_point deadline,
+    shared_ptr<Histogram> hist, shared_ptr<Histogram> hist_read,
+    shared_ptr<Histogram> hist_write, shared_ptr<atomic<int>> qps_record,
+    size_t thread_id) {
+  db->Init();
+  ycsbc::Client client(*db, wl);
+  size_t oks = 0;
+  utils::Timer timer;
+  while (std::chrono::steady_clock::now() < deadline) {
+    ycsbc::Operation op;
+    timer.Reset();
+    oks += client.DoTransaction(op, thread_id);
+    double duration = timer.GetDurationUs();
+    hist->Add(duration);
+    if (hist_read && hist_write)
+    {
+      switch (op)
+      {
+        case ycsbc::READ:
+          hist_read->Add(duration);
+          break;
+        case ycsbc::UPDATE:
+        case ycsbc::INSERT:
+          hist_write->Add(duration);
+          break;
+      }
+    }
+#ifdef QPS_RECORD
+    if (qps_record)
+      qps_record->fetch_add(1, std::memory_order_relaxed);
+#endif
+    if (oks % 1000000 == 0)
+      std::cout << "oks: " << oks << std::endl;
+  }
+  return oks;
+}
+
 int main(const int argc, const char *argv[]) {
 #ifdef TWITTER_TRACE
   YCSB_C_LOG_INFO("TWITTER_TRACE mode is enabled");
@@ -110,7 +151,9 @@ int main(const int argc, const char *argv[]) {
   utils::Properties props;
   string file_name = ParseCommandLine(argc, argv, props);
 
+#ifdef YCSB_USE_GLOG
   google::InitGoogleLogging(argv[0]);
+#endif
 
   ycsbc::DB *db = ycsbc::DBFactory::CreateDB(props);
   if (!db) {
@@ -148,6 +191,7 @@ int main(const int argc, const char *argv[]) {
   std::cout << "zero_padding: " << props.GetProperty(ycsbc::CoreWorkload::ZERO_PADDING_PROPERTY, ycsbc::CoreWorkload::ZERO_PADDING_DEFAULT) << std::endl;
   std::cout << "recordcount: " << props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY) << std::endl;
   std::cout << "operationcount: " << props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY) << std::endl;
+  std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
   std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
 #endif
 
@@ -171,7 +215,7 @@ int main(const int argc, const char *argv[]) {
 #endif
   for (int i = 0; i < num_threads; ++i) {
     auto hist = make_shared<Histogram>();
-    auto qps_record = make_shared<atomic<int>>();
+    auto qps_record = make_shared<atomic<int>>(0);
     hist->Clear();
     hists.emplace_back(hist);
     qps_records.emplace_back(qps_record);
@@ -223,7 +267,7 @@ int main(const int argc, const char *argv[]) {
     fout << "# Load duration (sec): " << duration / 1000.0 << endl;
     fout << "# Loading records:\t" << sum << endl;
     fout << "# Load throughput (KOPS): ";
-    fout << total_ops / duration << endl;
+    fout << sum / duration << endl;
     fout << hists[0]->ToString() << endl;
     fout << endl;
 #ifdef RPC_REPLICA
@@ -239,7 +283,7 @@ int main(const int argc, const char *argv[]) {
     cout << "# Load duration (sec): " << duration / 1000.0 << endl;
     cout << "# Loading records:\t" << sum << endl;
     cout << "# Load throughput (KOPS): ";
-    cout << total_ops / duration << endl;
+    cout << sum / duration << endl;
     cout << hists[0]->ToString() << endl;
     cout << endl;
 #ifdef RPC_REPLICA
@@ -263,8 +307,10 @@ int main(const int argc, const char *argv[]) {
   total_ops = ((ycsbc::TwitterTraceWorkload*)wl)->GetOperationCount();
   // 使 Reader 迭代器归位
   ((ycsbc::TwitterTraceWorkload*)wl)->ResetIterator();
+  const size_t runtime_seconds = 0;
 #else
   total_ops = std::stoul(props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY));
+  const size_t runtime_seconds = std::stoul(props.GetProperty("runtime_seconds", "0"));
 #endif
   vector<shared_ptr<Histogram>> hists_read;
   vector<shared_ptr<Histogram>> hists_write;
@@ -277,8 +323,9 @@ int main(const int argc, const char *argv[]) {
 #endif
 
   timer.Reset();
+  auto run_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(runtime_seconds);
   for (int i = 0; i < num_threads; ++i) {
-    auto qps_record = make_shared<atomic<int>>();
+    auto qps_record = make_shared<atomic<int>>(0);
     auto hist = make_shared<Histogram>();
     hist->Clear();
     hists.emplace_back(hist);
@@ -289,8 +336,15 @@ int main(const int argc, const char *argv[]) {
     hist_write->Clear();
     hists_write.emplace_back(hist_write);
     qps_records.emplace_back(qps_record);
-    actual_ops.emplace_back(async(launch::async,
-        DelegateClient, db, wl, total_ops / num_threads, false, hist, hist_read, hist_write, qps_record, static_cast<size_t>(i)));
+    if (runtime_seconds > 0) {
+      actual_ops.emplace_back(async(launch::async,
+          DelegateClientForDuration, db, wl, run_deadline, hist, hist_read,
+          hist_write, qps_record, static_cast<size_t>(i)));
+    } else {
+      actual_ops.emplace_back(async(launch::async,
+          DelegateClient, db, wl, total_ops / num_threads, false, hist,
+          hist_read, hist_write, qps_record, static_cast<size_t>(i)));
+    }
   }
   assert(actual_ops.size() == (size_t)num_threads);
 
@@ -330,8 +384,9 @@ int main(const int argc, const char *argv[]) {
     }
     fout << "# Run duration (sec): " << duration / 1000.0 << endl;
     fout << "# Run operations:\t" << sum << endl;
+    fout << "# Run target duration (sec): " << runtime_seconds << endl;
     fout << "# Run throughput (KOPS): ";
-    fout << total_ops / duration << endl;
+    fout << sum / duration << endl;
     fout << hists[0]->ToString() << endl;
     fout << "Read info: " << endl;
     fout << hists_read[0]->ToString() << endl;
@@ -343,8 +398,9 @@ int main(const int argc, const char *argv[]) {
   {
   cout << "# Run duration (sec): " << duration / 1000.0 << endl;
   cout << "# Run operations:\t" << sum << endl;
+  cout << "# Run target duration (sec): " << runtime_seconds << endl;
   cout << "# Run throughput (KOPS): ";
-  cout << total_ops / duration << endl;
+  cout << sum / duration << endl;
   cout << hists[0]->ToString() << endl;
     cout << "Read info: " << endl;
     cout << hists_read[0]->ToString() << endl;
@@ -352,7 +408,9 @@ int main(const int argc, const char *argv[]) {
     cout << hists_write[0]->ToString() << endl;
   }
 
+#ifdef YCSB_USE_GLOG
   google::ShutdownGoogleLogging();
+#endif
   delete db;
 }
 
@@ -447,6 +505,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("operationcount", argv[argindex]);
         argindex++;
     }
+    // 添加 runtime_seconds 参数；大于 0 时 run 阶段按时长结束
+    else if (strcmp(argv[argindex], "-runtime_seconds") == 0 || strcmp(argv[argindex], "-run_seconds") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("runtime_seconds", argv[argindex]);
+        argindex++;
+    }
     // 添加 requestdistribution 参数
     else if (strcmp(argv[argindex], "-requestdistribution") == 0)
     {
@@ -469,6 +539,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
             exit(0);
         }
         props.SetProperty("rdma_device", argv[argindex]);
+        argindex++;
+    }
+    // 添加 use_rdma 参数
+    else if (strcmp(argv[argindex], "-use_rdma") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("use_rdma", argv[argindex]);
         argindex++;
     }
     // 添加 exportfile 参数
@@ -552,11 +634,12 @@ void UsageMessage(const char *command) {
   cout << "  -fieldlength: specify the fieldlength, cover the attribute in workload file" << endl;
   cout << "  -recordcount: specify the recordcount, cover the attribute in workload file" << endl;
   cout << "  -operationcount: specify the operationcount, cover the attribute in workload file" << endl;
+  cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
+  cout << "  -use_rdma: true or false for bRPC channel RDMA transport" << endl;
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
 }
 
 inline bool StrStartWith(const char *str, const char *pre) {
   return strncmp(str, pre, strlen(pre)) == 0;
 }
-

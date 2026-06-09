@@ -9,13 +9,20 @@ trap 'kill $(jobs -p)' SIGINT
 sudo apt update && sudo apt install -y nvme-cli
 
 home_path="/users/icewater/setups"
-spdk_setup_path="${home_path}/spdk-24.05.x"
+nofdb_repo="${NOFDB_REPO_ROOT:-${NOFDB_EVAL_REMOTE_REPO:-${HOME}/setups/NoFDB}}"
+spdk_common="${NOFDB_EVAL_SPDK_COMMON_SH:-${nofdb_repo}/setup/evaluation/spdk/spdk_common.sh}"
+# shellcheck source=/dev/null
+source "$spdk_common"
+spdk_setup_path="$(nofdb_spdk_root)"
+nofdb_nvme="$(nofdb_spdk_target_namespace "$nofdb_nvme")"
 nvmf_tgt_cpu_mask="0x1"
+
+device_bdf="$(nofdb_spdk_resolve_target_bdf "/dev/${nofdb_nvme}")"
 
 cd ${spdk_setup_path}
 
-sudo ./scripts/rpc.py spdk_kill_instance SIGINT
-sudo ./scripts/setup.sh reset
+nofdb_spdk_kill_target "${spdk_setup_path}"
+nofdb_spdk_reset_device "${spdk_setup_path}" "${device_bdf}"
 
 sleep 3
 # sudo dd if=/dev/zero of=/dev/${nofdb_nvme} bs=1M count=10000 status=progress
@@ -25,10 +32,10 @@ echo "Format NVMe successfully"
 local_ip=`rdma link show | awk '$4 == "ACTIVE" {print $8}' | xargs -I {} ip -4 -o addr show {} | awk '{print $4}' | cut -d'/' -f1 | grep "10.10."`
 echo "local_ip: ${local_ip}"
 
-sudo sysctl -w vm.nr_hugepages=16384
-sudo ./scripts/setup.sh
-device_bdf=$(sudo ./scripts/setup.sh status 2>/dev/null | awk '$1 ~ /^NVMe/ && $6 == "vfio-pci" {print $2}' | tail -n 1)
+nofdb_spdk_setup_device "${spdk_setup_path}" "${device_bdf}" 16384
+device_bdf="$(nofdb_spdk_confirm_bound "${spdk_setup_path}" "${device_bdf}")"
 echo "device_bdf: ${device_bdf}"
+[[ -n "${device_bdf}" ]] || { echo "failed to bind target NVMe to SPDK"; exit 2; }
 # 这里的参数是否需要调整？
 sudo ./build/examples/nvmf -m ${nvmf_tgt_cpu_mask} -r /var/tmp/spdk.sock &>/dev/null &
 ps -aux | grep nvmf

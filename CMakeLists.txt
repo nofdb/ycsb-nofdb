@@ -63,7 +63,17 @@ if(TWITTER_TRACE)
 endif()
 message(STATUS "*** TWITTER_TRACE: ${TWITTER_TRACE}")
 
+option(YCSB_USE_GLOG "Initialize and link glog from the YCSB main program" ON)
+if(YCSB_USE_GLOG)
+    add_compile_definitions(YCSB_USE_GLOG)
+endif()
+message(STATUS "*** YCSB_USE_GLOG: ${YCSB_USE_GLOG}")
+
 find_package(Threads REQUIRED)
+find_package(Protobuf REQUIRED)
+
+option(YCSB_BRPC_ROCKSDB_BASELINE "Enable bRPC + native RocksDB YCSB baseline backend" ON)
+message(STATUS "*** YCSB_BRPC_ROCKSDB_BASELINE: ${YCSB_BRPC_ROCKSDB_BASELINE}")
 
 find_package(TBB QUIET)
 if(NOT TARGET TBB::tbb)
@@ -83,30 +93,110 @@ if(NOT TARGET TBB::tbb)
         INTERFACE_INCLUDE_DIRECTORIES "${TBB_INCLUDE_DIR}")
 endif()
 
-set(NOFDB_BRPC_BUILD_SERVERS OFF CACHE BOOL "Build NoFDB brpc server binaries" FORCE)
-if(NOT TARGET nofdb_brpc_client)
-    add_subdirectory("${NOFDB_ROOT}/src/rpc/brpc" "${CMAKE_BINARY_DIR}/nofdb_brpc")
+if(YCSB_USE_GLOG)
+    find_library(YCSB_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_GLOG_LIB "glog library")
+endif()
+
+option(YCSB_NOFDB_BACKEND "Enable NoFDB YCSB backend" ON)
+message(STATUS "*** YCSB_NOFDB_BACKEND: ${YCSB_NOFDB_BACKEND}")
+
+if(YCSB_NOFDB_BACKEND)
+    add_compile_definitions(YCSB_NOFDB_BACKEND)
+    set(NOFDB_BRPC_BUILD_SERVERS OFF CACHE BOOL "Build NoFDB brpc server binaries" FORCE)
+    if(NOT TARGET nofdb_brpc_client)
+        add_subdirectory("${NOFDB_ROOT}/src/rpc/brpc" "${CMAKE_BINARY_DIR}/nofdb_brpc")
+    endif()
 endif()
 
 set(YCSB_SOURCES
     db/db_factory.cc
     db/hashtable_db.cc
-    db/nofdb_db.cc
     core/core_workload.cc
     core/histogram.cc
     core/twitter_trace_workload.cc
     modules/twitter_trace_reader.cc
 )
 
+if(YCSB_NOFDB_BACKEND)
+    list(APPEND YCSB_SOURCES db/nofdb_db.cc)
+endif()
+
+if(YCSB_BRPC_ROCKSDB_BASELINE)
+    find_package(OpenSSL REQUIRED)
+    find_path(YCSB_BRPC_INCLUDE_DIR
+        NAMES brpc/rdma/rdma_helper.h
+        HINTS "${NOFDB_DEPS_PREFIX}/include")
+    ycsb_require_found(YCSB_BRPC_INCLUDE_DIR "bRPC headers")
+
+    find_library(YCSB_BRPC_LIB
+        NAMES brpc libbrpc.a
+        HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_BRPC_LIB "bRPC library")
+    find_library(YCSB_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_GFLAGS_LIB "gflags library")
+    find_library(YCSB_LEVELDB_LIB NAMES leveldb HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_LEVELDB_LIB "LevelDB library")
+    find_library(YCSB_EVENT_LIB NAMES event HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_EVENT_LIB "libevent library")
+    find_library(YCSB_IBVERBS_LIB NAMES ibverbs HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_IBVERBS_LIB "libibverbs library")
+    find_library(YCSB_RDMACM_LIB NAMES rdmacm HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_RDMACM_LIB "librdmacm library")
+
+    add_compile_definitions(YCSB_BRPC_ROCKSDB_BASELINE)
+    protobuf_generate_cpp(YCSB_BRPC_ROCKSDB_PROTO_SRCS YCSB_BRPC_ROCKSDB_PROTO_HDRS
+        "${CMAKE_CURRENT_SOURCE_DIR}/baseline_brpc/proto/test.proto")
+    list(APPEND YCSB_SOURCES
+        db/merged_backends/brpc_baseline/brpc_rocksdb_db.cc
+        baseline_brpc/brpc_rocksdb/rocksdb_client_brpc.cc
+        ${YCSB_BRPC_ROCKSDB_PROTO_SRCS}
+        ${YCSB_BRPC_ROCKSDB_PROTO_HDRS}
+    )
+endif()
+
 add_executable(ycsb ycsbc.cc ${YCSB_SOURCES})
 
 target_include_directories(ycsb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
+if(YCSB_BRPC_ROCKSDB_BASELINE)
+    target_include_directories(ycsb
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/baseline_brpc/include"
+            "${CMAKE_CURRENT_BINARY_DIR}"
+            "${YCSB_BRPC_INCLUDE_DIR}"
+    )
+endif()
+
 target_link_libraries(ycsb
     PRIVATE
         TBB::tbb
-        nofdb_brpc_client
+        ${Protobuf_LIBRARIES}
 )
+
+if(YCSB_NOFDB_BACKEND)
+    target_link_libraries(ycsb PRIVATE nofdb_brpc_client)
+endif()
+
+if(YCSB_BRPC_ROCKSDB_BASELINE)
+    target_link_libraries(ycsb
+        PRIVATE
+            ${YCSB_BRPC_LIB}
+            ${YCSB_GFLAGS_LIB}
+            ${YCSB_LEVELDB_LIB}
+            ${YCSB_EVENT_LIB}
+            ${YCSB_IBVERBS_LIB}
+            ${YCSB_RDMACM_LIB}
+            OpenSSL::SSL
+            OpenSSL::Crypto
+            dl
+            z
+    )
+endif()
+
+if(YCSB_USE_GLOG)
+    target_link_libraries(ycsb PRIVATE ${YCSB_GLOG_LIB})
+endif()
 
 message(STATUS "NOFDB_ROOT: ${NOFDB_ROOT}")
 message(STATUS "NOFDB_DEPS_PREFIX: ${NOFDB_DEPS_PREFIX}")

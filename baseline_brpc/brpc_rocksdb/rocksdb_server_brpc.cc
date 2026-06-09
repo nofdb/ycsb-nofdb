@@ -67,6 +67,18 @@ struct Stats
     latencies = other.latencies;
     cpu_utilizations = other.cpu_utilizations;
   }
+  Stats &operator=(const Stats &other)
+  {
+    if (this != &other)
+    {
+      total_bytes = other.total_bytes.load(std::memory_order_acquire);
+      total_latencies = other.total_latencies.load(std::memory_order_acquire);
+      total_requests = other.total_requests.load(std::memory_order_acquire);
+      latencies = other.latencies;
+      cpu_utilizations = other.cpu_utilizations;
+    }
+    return *this;
+  }
   void clear()
   {
     total_bytes = 0;
@@ -160,6 +172,7 @@ public:
       // record the statistics
       if (g_enable_stats)
       {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
         this->server_stats_.latencies.push_back(latency_ns);
         this->server_stats_.total_latencies += latency_ns;
         this->server_stats_.total_requests++;
@@ -180,6 +193,7 @@ private:
         // Do Nothing
       } else {
         double utilization = calculate_cpu_utilization(last_total_time_, last_process_time_);
+        std::lock_guard<std::mutex> lock(stats_mutex_);
         server_cpu_utilizations.push_back(utilization);
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -235,32 +249,56 @@ private:
       double qps;
 
       // 计算
-      Stats server_stats(source_server_stats);
-      source_server_stats.clear();
+      Stats server_stats;
+      {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        server_stats = source_server_stats;
+        source_server_stats.clear();
+      }
       if (g_enable_stats)
       {
-        std::sort(server_stats.latencies.begin(), server_stats.latencies.end());
-        // pop head and tail
-        server_stats.latencies.erase(server_stats.latencies.begin());
-        server_stats.latencies.pop_back();
-        server_stats.total_requests -= 2;
-        server_stats.total_bytes -= (2 * g_kv_size);
-        avg_latency_us = std::accumulate(server_stats.latencies.begin(),
-                                                server_stats.latencies.end(), 0.0) / 
-                                                (server_stats.total_requests * 1000.0);
-        // avg_latency_us = server_stats.total_latencies / (server_stats.total_requests * 1000.0);
-        p90 = server_stats.latencies[server_stats.latencies.size() * 90 / 100] / 1000.0;
-        p99 = server_stats.latencies[server_stats.latencies.size() * 99 / 100] / 1000.0;
-        p999 = server_stats.latencies[server_stats.latencies.size() * 999 / 1000] / 1000.0;
-        // calculate avg cpu utilization, throughput, qps
-        throughput = server_stats.total_bytes / (1024 * 1024 * 1.0) / eplased_time_sec;
-        qps = server_stats.total_requests / 1000.0 / eplased_time_sec;   
+        if (server_stats.latencies.size() > 2 && server_stats.total_requests > 2)
+        {
+          std::sort(server_stats.latencies.begin(), server_stats.latencies.end());
+          // pop head and tail
+          server_stats.latencies.erase(server_stats.latencies.begin());
+          server_stats.latencies.pop_back();
+          server_stats.total_requests -= 2;
+          server_stats.total_bytes -= (2 * g_kv_size);
+          avg_latency_us = std::accumulate(server_stats.latencies.begin(),
+                                                  server_stats.latencies.end(), 0.0) /
+                                                  (server_stats.total_requests * 1000.0);
+          // avg_latency_us = server_stats.total_latencies / (server_stats.total_requests * 1000.0);
+          p90 = server_stats.latencies[server_stats.latencies.size() * 90 / 100] / 1000.0;
+          p99 = server_stats.latencies[server_stats.latencies.size() * 99 / 100] / 1000.0;
+          p999 = server_stats.latencies[server_stats.latencies.size() * 999 / 1000] / 1000.0;
+          // calculate avg cpu utilization, throughput, qps
+          throughput = server_stats.total_bytes / (1024 * 1024 * 1.0) / eplased_time_sec;
+          qps = server_stats.total_requests / 1000.0 / eplased_time_sec;
+        }
+        else
+        {
+          avg_latency_us = 0.0;
+          p90 = 0.0;
+          p99 = 0.0;
+          p999 = 0.0;
+          throughput = 0.0;
+          qps = 0.0;
+        }
       }
       
-      double avg_cpu_utilization = std::accumulate(
-                                      server_stats.cpu_utilizations.begin() + 1,
-                                      server_stats.cpu_utilizations.end() - 1, 0.0) 
-                                      / (server_stats.cpu_utilizations.size() - 2);
+      double avg_cpu_utilization = 0.0;
+      if (server_stats.cpu_utilizations.size() > 2) {
+        avg_cpu_utilization = std::accumulate(
+                                server_stats.cpu_utilizations.begin() + 1,
+                                server_stats.cpu_utilizations.end() - 1, 0.0)
+                                / (server_stats.cpu_utilizations.size() - 2);
+      } else if (!server_stats.cpu_utilizations.empty()) {
+        avg_cpu_utilization = std::accumulate(
+                                server_stats.cpu_utilizations.begin(),
+                                server_stats.cpu_utilizations.end(), 0.0)
+                                / server_stats.cpu_utilizations.size();
+      }
 
       // 输出
       if (record_cnt == 1) {
@@ -400,6 +438,7 @@ private:
   rocksdb::DB *db_;                       // rocksdb instance
 
   std::string server_address_;
+  std::mutex stats_mutex_;
 
   std::thread cpu_monitor_;
   uint64_t last_total_time_ = 0;

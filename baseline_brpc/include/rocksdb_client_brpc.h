@@ -46,9 +46,11 @@ public:
 
   ~RocksDBClientBrpc()
   {
+    stop_monitor_.store(true);
     if (this->cpu_monitor_.joinable()) {
       this->cpu_monitor_.join();
     }
+    delete channel_;
   }
     
   int Get(const std::string &key, std::string &value);

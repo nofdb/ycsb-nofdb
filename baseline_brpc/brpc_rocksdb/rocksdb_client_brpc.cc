@@ -208,10 +208,18 @@ void RocksDBClientBrpc::PrintCpuUtilization(std::vector<double> &cpu_utilization
     return;
 
   // print avg cpu utilization
-  double avg_cpu_utilization = std::accumulate(
-                                  cpu_utilizations.begin() + 1,
-                                  cpu_utilizations.end() - 1, 0.0) 
-                                  / (cpu_utilizations.size() - 2);
+  double avg_cpu_utilization = 0.0;
+  if (cpu_utilizations.size() > 2) {
+    avg_cpu_utilization = std::accumulate(
+                              cpu_utilizations.begin() + 1,
+                              cpu_utilizations.end() - 1, 0.0)
+                              / (cpu_utilizations.size() - 2);
+  } else {
+    avg_cpu_utilization = std::accumulate(
+                              cpu_utilizations.begin(),
+                              cpu_utilizations.end(), 0.0)
+                              / cpu_utilizations.size();
+  }
   printf("\nAvg CPU utilization (percent): %.2lf\n", avg_cpu_utilization);
   printf("\n");
 

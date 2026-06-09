@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <memory>
 
-#include "../../include/rocksdb_client_brpc.h"
+#include "rocksdb_client_brpc.h"
 
 namespace ycsbc
 {

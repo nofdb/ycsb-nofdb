@@ -87,7 +87,6 @@ namespace ycsbc
 
   BrpcRocksDB::~BrpcRocksDB()
   {
-    db_->~RocksDBClientBrpc();
     delete db_;
   }
 
