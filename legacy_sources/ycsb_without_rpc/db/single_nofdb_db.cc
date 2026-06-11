@@ -1,19 +1,35 @@
 #include "single_nofdb_db.h"
 
 #ifdef USE_NOFDB_TAG
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+#include "core/timer.h"
+#include "core/ycsb_diagnostics.h"
+#include "db/nofdb/utils/nofdb_diagnostics.h"
+#endif
 
 namespace ycsbc
 {
-  SingleNoFDB::SingleNoFDB(const char *dbPath, uint64_t thread_num, uint64_t wal_buffer_size)
+  SingleNoFDB::SingleNoFDB(const char *dbPath, uint64_t thread_num,
+                           uint64_t wal_buffer_size, uint64_t whoami)
+      : db_(nullptr), whoami_(whoami)
   {
     rocksdb::Options options;
     rocksdb::DBOptions db_options;
+
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    rocksdb::NoFDBDiagnosticsReset();
+    rocksdb::NoFDBDiagnosticsSetEnabled(
+        YCSBDiagnostics::Enabled() ||
+        rocksdb::NoFDBDiagnosticsRequestTraceEnabled());
+#endif
 
     db_options.create_if_missing = true;
     db_options.use_nofdb_impl = true;
     db_options.nofdb_thread_num = thread_num;
     db_options.wal_buffer_size = wal_buffer_size;
-    db_options.whoami = 0;
+    db_options.whoami = static_cast<uint8_t>(whoami);
+    db_options.whoami_of_current_process = whoami;
+    db_options.is_degraded_service = false;
 
     options = rocksdb::Options(db_options, rocksdb::ColumnFamilyOptions());
 
@@ -104,20 +120,43 @@ namespace ycsbc
   int SingleNoFDB::Insert(const std::string &table, const std::string &key,
                       std::vector<KVPair> &values, uint64_t thread_id)
   {
+    (void)table;
     rocksdb::Status s;
     auto wo = rocksdb::WriteOptions();
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    utils::Timer backend_timer;
+#endif
     for (KVPair &p : values)
     {
 #ifdef WITH_KVCACHE
       this->_kvcache->put(key, p.second);
 #endif
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      utils::Timer put_timer;
+#endif
       s = db_->Put(wo, key, p.second, thread_id);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+      double put_us = put_timer.GetDurationUs();
+      YCSBDiagnostics::Record("backend_put_call_us", put_us);
+      rocksdb::NoFDBDiagnosticsRecordTraceEvent(
+          "single_nofdb", "backend_put_call_us",
+          static_cast<uint64_t>(put_us));
+#endif
       if (!s.ok())
       {
           std::cerr << "insert error " << s.ToString() << std::endl;
           return DB::kErrorNoData;
       }
     }
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    double insert_us = backend_timer.GetDurationUs();
+    YCSBDiagnostics::Record("backend_insert_total_us", insert_us);
+    rocksdb::NoFDBDiagnosticsRecordTraceEvent(
+        "single_nofdb", "backend_insert_total_us",
+        static_cast<uint64_t>(insert_us));
+    YCSBDiagnostics::Record("backend_values_per_op",
+                            static_cast<double>(values.size()));
+#endif
     return DB::kOK;
   }
 
@@ -146,6 +185,9 @@ namespace ycsbc
 
   SingleNoFDB::~SingleNoFDB()
   {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+    rocksdb::NoFDBDiagnosticsSetEnabled(false);
+#endif
     delete db_;
   }
 }

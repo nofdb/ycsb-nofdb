@@ -8,6 +8,7 @@
 
 #include "db_factory.h"
 
+#include <filesystem>
 #include <string>
 #include "db/basic_db.h"
 #include "db/lock_stl_db.h"
@@ -32,17 +33,28 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
   } else if (props["dbname"] == "tbb_scan") {
     return new TbbScanDB;
   } else if (props["dbname"] == "rocksdb") {
-    std::filesystem::create_directories(rocksdb_path);
-    return new RocksDB(rocksdb_path.c_str());
+    const std::string db_path =
+        props.GetProperty("rocksdb_path", props.GetProperty("db_path", rocksdb_path));
+    std::filesystem::create_directories(db_path);
+    return new RocksDB(db_path.c_str());
   }else if (props["dbname"] == "single_nofdb") {
-    const uint64_t wal_buffer_size = stoi(props.GetProperty("wal_buffer_size", "4096"));
+    const std::string db_path = props.GetProperty(
+        "nofdb_db_path", props.GetProperty("rocksdb_path",
+                                           props.GetProperty("db_path", rocksdb_path)));
+    const uint64_t wal_buffer_size = std::stoull(props.GetProperty("wal_buffer_size", "4096"));
+    const uint64_t thread_num =
+        std::stoull(props.GetProperty("nofdb_thread_num",
+                                      props.GetProperty("threadcount", "1")));
+    const uint64_t whoami =
+        std::stoull(props.GetProperty("nofdb_whoami", "0"));
+    std::filesystem::create_directories(db_path);
 #ifdef USE_NOFDB_TAG
-    return new SingleNoFDB(rocksdb_path.c_str(), stoi(props.GetProperty("threadcount", "1")), wal_buffer_size);
+    return new SingleNoFDB(db_path.c_str(), thread_num, wal_buffer_size, whoami);
 #else
     std::cerr << "Can't use single_nofdb while USE_NOFDB_TAG is undefined" << std::endl;
+    return NULL;
 #endif
   }else {
     return NULL;
   }
 }
-

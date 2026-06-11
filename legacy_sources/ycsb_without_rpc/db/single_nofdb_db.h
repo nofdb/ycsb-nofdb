@@ -24,7 +24,8 @@ namespace ycsbc
   class SingleNoFDB : public DB
   {
   public:
-    SingleNoFDB(const char *dbPath, uint64_t thread_num, uint64_t wal_buffered_pages = 16); // Open, 获取 db_
+    SingleNoFDB(const char *dbPath, uint64_t thread_num,
+                uint64_t wal_buffer_size = 4096, uint64_t whoami = 0);
 
     int Read(const std::string &table, const std::string &key,
               const std::vector<std::string> *fields, std::vector<KVPair> &result);
@@ -49,6 +50,7 @@ namespace ycsbc
 
   private:
     rocksdb::DB *db_;
+    uint64_t whoami_;
     rocksdb::Iterator *it{nullptr};
 #ifdef WITH_KVCACHE
     LRUKVCache<std::string, std::string, KVCacheWithLock>* _kvcache;

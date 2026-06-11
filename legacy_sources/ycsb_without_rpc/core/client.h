@@ -12,8 +12,13 @@
 #include <string>
 #include "db.h"
 #include "core_workload.h"
+#include "timer.h"
 #include "twitter_trace_workload.h"
 #include "utils.h"
+#include "ycsb_diagnostics.h"
+#if defined(USE_NOFDB_TAG) && defined(NOFDB_ENABLE_DIAGNOSTICS)
+#include "db/nofdb/utils/nofdb_diagnostics.h"
+#endif
 
 namespace ycsbc {
 
@@ -39,26 +44,56 @@ class Client {
 };
 
 inline bool Client::DoInsert(const size_t thread_id) {
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  utils::Timer diag_timer;
+#endif
 #ifdef TWITTER_TRACE
   TwitterTraceWorkload* t_wl = static_cast<TwitterTraceWorkload*>(workload_);
   std::string key = t_wl->NextSequenceKey(thread_id);
   std::vector<DB::KVPair> pairs;
   t_wl->BuildValues(pairs, thread_id);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  double build_us = diag_timer.GetDurationUs();
+  YCSBDiagnostics::Record("ycsb_key_value_build_us", build_us);
 #ifdef USE_NOFDB_TAG
-  return (db_.Insert(workload_->NextTable(), key, pairs, thread_id) == DB::kOK);
+  rocksdb::NoFDBDiagnosticsRecordTraceEvent(
+      "ycsb", "ycsb_key_value_build_us", static_cast<uint64_t>(build_us));
+#endif
+  diag_timer.Reset();
+#endif
+#ifdef USE_NOFDB_TAG
+  int status = db_.Insert(workload_->NextTable(), key, pairs, thread_id);
 #else
-  return (db_.Insert(workload_->NextTable(), key, pairs) == DB::kOK);
+  int status = db_.Insert(workload_->NextTable(), key, pairs);
 #endif
 #else
   std::string key = workload_->NextSequenceKey();
   std::vector<DB::KVPair> pairs;
   workload_->BuildValues(pairs);
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  double build_us = diag_timer.GetDurationUs();
+  YCSBDiagnostics::Record("ycsb_key_value_build_us", build_us);
 #ifdef USE_NOFDB_TAG
-  return (db_.Insert(workload_->NextTable(), key, pairs, thread_id) == DB::kOK);
+  rocksdb::NoFDBDiagnosticsRecordTraceEvent(
+      "ycsb", "ycsb_key_value_build_us", static_cast<uint64_t>(build_us));
+#endif
+  diag_timer.Reset();
+#endif
+#ifdef USE_NOFDB_TAG
+  int status = db_.Insert(workload_->NextTable(), key, pairs, thread_id);
 #else
-  return (db_.Insert(workload_->NextTable(), key, pairs) == DB::kOK);
+  int status = db_.Insert(workload_->NextTable(), key, pairs);
 #endif
 #endif
+#ifdef NOFDB_ENABLE_DIAGNOSTICS
+  double db_call_us = diag_timer.GetDurationUs();
+  YCSBDiagnostics::Record("ycsb_db_call_us", db_call_us);
+#ifdef USE_NOFDB_TAG
+  rocksdb::NoFDBDiagnosticsRecordTraceEvent(
+      "ycsb", "ycsb_db_call_us", static_cast<uint64_t>(db_call_us));
+#endif
+#endif
+  return status == DB::kOK;
 }
 
 inline bool Client::DoTransaction(const size_t thread_id) {

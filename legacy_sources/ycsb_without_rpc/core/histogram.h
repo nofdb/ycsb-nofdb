@@ -16,6 +16,13 @@ class Histogram {
   void Add(double value);
   void Merge(const Histogram& other);
 
+  double Count() const;
+  double Min() const;
+  double Max() const;
+  double AverageValue() const;
+  double StandardDeviationValue() const;
+  double PercentileValue(double p) const;
+
   std::string ToString() const;
 
  private:

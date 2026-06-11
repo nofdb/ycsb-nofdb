@@ -9,6 +9,7 @@
 #ifndef YCSB_C_DB_H_
 #define YCSB_C_DB_H_
 
+#include <cstdint>
 #include <vector>
 #include <string>
 
@@ -71,7 +72,10 @@ class DB {
   virtual int Update(const std::string &table, const std::string &key,
                      std::vector<KVPair> &values) = 0;
   virtual int Update(const std::string &table, const std::string &key,
-                     std::vector<KVPair> &values, uint64_t thread_id){}
+                     std::vector<KVPair> &values, uint64_t thread_id) {
+    (void)thread_id;
+    return Update(table, key, values);
+  }
   ///
   /// Inserts a record into the database.
   /// Field/value pairs in the specified vector are written into the record.
@@ -84,7 +88,10 @@ class DB {
   virtual int Insert(const std::string &table, const std::string &key,
                      std::vector<KVPair> &values) = 0;
   virtual int Insert(const std::string &table, const std::string &key,
-                     std::vector<KVPair> &values, uint64_t thread_id){}
+                     std::vector<KVPair> &values, uint64_t thread_id) {
+    (void)thread_id;
+    return Insert(table, key, values);
+  }
   ///
   /// Deletes a record from the database.
   ///

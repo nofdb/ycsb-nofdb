@@ -232,6 +232,18 @@ double Histogram::StandardDeviation() const {
   return sqrt(variance);
 }
 
+double Histogram::Count() const { return num_; }
+
+double Histogram::Min() const { return num_ == 0.0 ? 0.0 : min_; }
+
+double Histogram::Max() const { return num_ == 0.0 ? 0.0 : max_; }
+
+double Histogram::AverageValue() const { return Average(); }
+
+double Histogram::StandardDeviationValue() const { return StandardDeviation(); }
+
+double Histogram::PercentileValue(double p) const { return Percentile(p); }
+
 std::string Histogram::ToString() const {
   std::string r;
   char buf[300];
@@ -267,4 +279,3 @@ std::string Histogram::ToString() const {
   }
   return r;
 }
-
