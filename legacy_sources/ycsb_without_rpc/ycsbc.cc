@@ -266,6 +266,10 @@ int main(const int argc, const char *argv[]) {
 #endif
   ycsbc::YCSBDiagnostics::Export();
   if (load_only) {
+#if defined(USE_NOFDB_TAG) && defined(NOFDB_DIRECT_SINGLE_PROCESS)
+    // Export is complete; exit the direct smoke process before SPDK teardown races.
+    std::_Exit(0);
+#endif
     delete db;
     delete wl;
     return 0;
