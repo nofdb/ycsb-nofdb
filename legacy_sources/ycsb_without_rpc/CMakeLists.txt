@@ -54,6 +54,7 @@ set(PROJECT_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR})
 
 find_package(Threads REQUIRED)
+find_library(GLOG_LIB NAMES glog REQUIRED)
 
 ###### brpc ######
 #include(FindProtobuf)
@@ -116,6 +117,7 @@ target_link_libraries(ycsb PRIVATE
         TBB::tbb
         ${NOFDB_ROCKSDB_TARGET}
         ${SPDK_LIBRARY_DEPENDENCIES}
+        ${GLOG_LIB}
         pthread
         dl
         rt
