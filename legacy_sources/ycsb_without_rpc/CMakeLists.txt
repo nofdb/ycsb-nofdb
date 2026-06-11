@@ -37,6 +37,13 @@ if(NOFDB_ENABLE_DIAGNOSTICS)
 endif()
 message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
 
+option(NOFDB_DIRECT_SINGLE_PROCESS
+  "Build single_nofdb for direct single-process diagnostics" OFF)
+if(NOFDB_DIRECT_SINGLE_PROCESS)
+  add_definitions(-DNOFDB_DIRECT_SINGLE_PROCESS)
+endif()
+message(STATUS "*** NOFDB_DIRECT_SINGLE_PROCESS: ${NOFDB_DIRECT_SINGLE_PROCESS}")
+
 option(TWITTER_TRACE "twitter trace" OFF)
 if(TWITTER_TRACE)
     add_definitions(-DTWITTER_TRACE)

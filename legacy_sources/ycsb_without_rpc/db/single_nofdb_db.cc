@@ -188,7 +188,12 @@ namespace ycsbc
 #ifdef NOFDB_ENABLE_DIAGNOSTICS
     rocksdb::NoFDBDiagnosticsSetEnabled(false);
 #endif
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+    // The direct smoke process exits after export; avoid the NoFInitiator teardown race.
+    db_ = nullptr;
+#else
     delete db_;
+#endif
   }
 }
 #endif
