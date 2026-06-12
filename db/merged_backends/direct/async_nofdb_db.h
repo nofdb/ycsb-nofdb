@@ -23,7 +23,8 @@ class AsyncSingleNoFDB {
   using Ticket = WriteTicket;
 
   AsyncSingleNoFDB(const char* db_path, uint64_t thread_num,
-                   uint64_t wal_buffer_size = 4096, uint64_t whoami = 0);
+                   uint64_t wal_buffer_size = 4096, uint64_t whoami = 0,
+                   bool force_fresh = false);
   ~AsyncSingleNoFDB();
 
   AsyncSingleNoFDB(const AsyncSingleNoFDB&) = delete;

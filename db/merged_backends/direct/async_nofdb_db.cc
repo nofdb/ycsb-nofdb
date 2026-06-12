@@ -9,7 +9,8 @@
 namespace ycsbc {
 
 AsyncSingleNoFDB::AsyncSingleNoFDB(const char* db_path, uint64_t thread_num,
-                                   uint64_t wal_buffer_size, uint64_t whoami) {
+                                   uint64_t wal_buffer_size, uint64_t whoami,
+                                   bool force_fresh) {
   std::filesystem::create_directories(db_path);
 
   ROCKSDB_NAMESPACE::DBOptions db_options;
@@ -20,6 +21,7 @@ AsyncSingleNoFDB::AsyncSingleNoFDB(const char* db_path, uint64_t thread_num,
   db_options.whoami = static_cast<uint8_t>(whoami);
   db_options.whoami_of_current_process = whoami;
   db_options.is_degraded_service = false;
+  db_options.nofdb_force_fresh = force_fresh;
 
   ROCKSDB_NAMESPACE::Options options(
       db_options, ROCKSDB_NAMESPACE::ColumnFamilyOptions());

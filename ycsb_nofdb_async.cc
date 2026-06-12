@@ -58,6 +58,7 @@ void UsageMessage(const char* command) {
             << "  -nofdb_thread_num n\n"
             << "  -nofdb_whoami n\n"
             << "  -nofdb_db_path path\n"
+            << "  -nofdb_force_fresh true|false\n"
             << "  -exportfile path\n"
             << "  -quiet true|false\n";
 }
@@ -143,6 +144,9 @@ std::string ParseCommandLine(int argc, const char* argv[],
       props->SetProperty("nofdb_whoami", RequireValue(argc, argv, &argindex));
     } else if (arg == "-nofdb_db_path") {
       props->SetProperty("nofdb_db_path", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-nofdb_force_fresh") {
+      props->SetProperty("nofdb_force_fresh",
+                         RequireValue(argc, argv, &argindex));
     } else if (arg == "-rocksdb_path" || arg == "-db_path") {
       props->SetProperty(arg == "-db_path" ? "db_path" : "rocksdb_path",
                          RequireValue(argc, argv, &argindex));
@@ -531,6 +535,8 @@ int main(int argc, const char* argv[]) {
       std::stoull(props.GetProperty("nofdb_thread_num",
                                     props.GetProperty("threadcount", "1")));
   const uint64_t whoami = std::stoull(props.GetProperty("nofdb_whoami", "0"));
+  const bool nofdb_force_fresh =
+      ParseBool(props.GetProperty("nofdb_force_fresh", "false"));
 
   if (!g_quiet) {
     std::cout << "dbname: " << dbname << '\n'
@@ -538,11 +544,12 @@ int main(int argc, const char* argv[]) {
               << "async_iodepth: " << iodepth << '\n'
               << "nofdb_thread_num: " << nofdb_thread_num << '\n'
               << "wal_buffer_size: " << wal_buffer_size << '\n'
+              << "nofdb_force_fresh: " << nofdb_force_fresh << '\n'
               << "nofdb_db_path: " << db_path << std::endl;
   }
 
   ycsbc::AsyncSingleNoFDB db(db_path.c_str(), nofdb_thread_num,
-                             wal_buffer_size, whoami);
+                             wal_buffer_size, whoami, nofdb_force_fresh);
 
   const size_t record_count =
       std::stoull(props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY));
