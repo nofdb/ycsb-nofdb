@@ -232,6 +232,11 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
     ycsb_require_found(YCSB_DIRECT_LZ4_LIB "lz4 library for async direct NoFDB")
     find_library(YCSB_DIRECT_ZSTD_LIB NAMES zstd HINTS "${NOFDB_DEPS_PREFIX}/lib")
     ycsb_require_found(YCSB_DIRECT_ZSTD_LIB "zstd library for async direct NoFDB")
+    find_path(YCSB_DIRECT_BRPC_INCLUDE_DIR
+        NAMES butil/containers/flat_map.h
+        HINTS "${NOFDB_DEPS_PREFIX}/include" "${NOFDB_BRPC_ROOT}/src")
+    ycsb_require_found(YCSB_DIRECT_BRPC_INCLUDE_DIR
+        "bRPC/butil headers for async direct NoFDB")
 
     set(NOFDB_ROCKSDB_IMPORTED_LIB "${NOFDB_ROCKSDB_BUILD_DIR}/librocksdb.a")
     if(EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}")
@@ -267,7 +272,9 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
     target_include_directories(ycsb_nofdb_async PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${NOFDB_ROOT}/deps/rocksdb-nofdb/include"
-        "${NOFDB_ROOT}/deps/rocksdb-nofdb")
+        "${NOFDB_ROOT}/deps/rocksdb-nofdb"
+        ${SPDK_INCLUDE_DIRS}
+        "${YCSB_DIRECT_BRPC_INCLUDE_DIR}")
     target_compile_definitions(ycsb_nofdb_async PRIVATE
         YCSB_NOFDB_ASYNC_DIRECT
         USE_NOFDB_TAG
