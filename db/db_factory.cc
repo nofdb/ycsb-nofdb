@@ -8,21 +8,20 @@
 
 #include "db/db_factory.h"
 
-#include <filesystem>
 #include <string>
 #include "db/basic_db.h"
 #include "db/lock_stl_db.h"
 #include "db/tbb_rand_db.h"
 #include "db/tbb_scan_db.h"
-// #include "db/rocksdb_db.h"
 #ifdef YCSB_NOFDB_BACKEND
 #include "db/nofdb_db.h"
 #endif
 #ifdef YCSB_BRPC_ROCKSDB_BASELINE
 #include "db/merged_backends/brpc_baseline/brpc_rocksdb_db.h"
 #endif
-
-const std::string rocksdb_path{"/mnt/nvme1/rocksdb_data"};
+#ifdef YCSB_DIRECT_ROCKSDB_BACKEND
+#include "db/merged_backends/direct/rocksdb_db.h"
+#endif
 
 using namespace std;
 using ycsbc::DB;
@@ -45,9 +44,13 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
         props.GetProperty("rdma_device"),
         props.GetProperty("use_rdma", "true"));
 #endif
+#ifdef YCSB_DIRECT_ROCKSDB_BACKEND
   } else if (props["dbname"] == "rocksdb") {
-    std::filesystem::create_directories(rocksdb_path);
+    return new RocksDB(props);
+#else
+  } else if (props["dbname"] == "rocksdb") {
     return nullptr;
+#endif
 #ifdef YCSB_NOFDB_BACKEND
   } else if (props["dbname"] == "nofdb") {
     return new NoFDB(props["rdma_device"]);

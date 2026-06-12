@@ -75,6 +75,10 @@ find_package(Protobuf REQUIRED)
 option(YCSB_BRPC_ROCKSDB_BASELINE "Enable bRPC + native RocksDB YCSB baseline backend" ON)
 message(STATUS "*** YCSB_BRPC_ROCKSDB_BASELINE: ${YCSB_BRPC_ROCKSDB_BASELINE}")
 
+option(YCSB_DIRECT_ROCKSDB_BACKEND
+    "Enable local native RocksDB YCSB backend for filesystem baselines" OFF)
+message(STATUS "*** YCSB_DIRECT_ROCKSDB_BACKEND: ${YCSB_DIRECT_ROCKSDB_BACKEND}")
+
 find_package(TBB QUIET)
 if(NOT TARGET TBB::tbb)
     find_path(TBB_INCLUDE_DIR
@@ -173,6 +177,34 @@ if(YCSB_BRPC_ROCKSDB_BASELINE)
     )
 endif()
 
+if(YCSB_DIRECT_ROCKSDB_BACKEND)
+    find_path(YCSB_DIRECT_ROCKSDB_INCLUDE_DIR
+        NAMES rocksdb/db.h
+        HINTS "${NOFDB_DEPS_PREFIX}/include")
+    ycsb_require_found(YCSB_DIRECT_ROCKSDB_INCLUDE_DIR
+        "native RocksDB headers for direct RocksDB backend")
+
+    find_library(YCSB_DIRECT_ROCKSDB_LIB
+        NAMES rocksdb librocksdb.a
+        HINTS "${NOFDB_DEPS_PREFIX}/lib" "${NOFDB_DEPS_PREFIX}/lib64")
+    ycsb_require_found(YCSB_DIRECT_ROCKSDB_LIB
+        "native RocksDB library for direct RocksDB backend")
+
+    set(YCSB_DIRECT_ROCKSDB_EXTRA_LIBS)
+    foreach(_rocksdb_dep IN ITEMS snappy lz4 zstd bz2 z)
+        string(TOUPPER "${_rocksdb_dep}" _rocksdb_dep_upper)
+        find_library(YCSB_DIRECT_ROCKSDB_${_rocksdb_dep_upper}_LIB
+            NAMES ${_rocksdb_dep}
+            HINTS "${NOFDB_DEPS_PREFIX}/lib" "${NOFDB_DEPS_PREFIX}/lib64")
+        if(YCSB_DIRECT_ROCKSDB_${_rocksdb_dep_upper}_LIB)
+            list(APPEND YCSB_DIRECT_ROCKSDB_EXTRA_LIBS
+                ${YCSB_DIRECT_ROCKSDB_${_rocksdb_dep_upper}_LIB})
+        endif()
+    endforeach()
+
+    list(APPEND YCSB_SOURCES db/merged_backends/direct/rocksdb_db.cc)
+endif()
+
 add_executable(ycsb ycsbc.cc ${YCSB_SOURCES})
 
 target_include_directories(ycsb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -184,6 +216,11 @@ if(YCSB_BRPC_ROCKSDB_BASELINE)
             "${CMAKE_CURRENT_BINARY_DIR}"
             "${YCSB_BRPC_INCLUDE_DIR}"
     )
+endif()
+
+if(YCSB_DIRECT_ROCKSDB_BACKEND)
+    target_compile_definitions(ycsb PRIVATE YCSB_DIRECT_ROCKSDB_BACKEND)
+    target_include_directories(ycsb PRIVATE "${YCSB_DIRECT_ROCKSDB_INCLUDE_DIR}")
 endif()
 
 target_link_libraries(ycsb
@@ -210,6 +247,18 @@ if(YCSB_BRPC_ROCKSDB_BASELINE)
             dl
             z
     )
+endif()
+
+if(YCSB_DIRECT_ROCKSDB_BACKEND)
+    target_link_libraries(ycsb
+        PRIVATE
+            ${YCSB_DIRECT_ROCKSDB_LIB}
+            ${YCSB_DIRECT_ROCKSDB_EXTRA_LIBS}
+            Threads::Threads
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(ycsb PRIVATE dl rt)
+    endif()
 endif()
 
 if(YCSB_USE_GLOG)

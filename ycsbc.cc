@@ -18,7 +18,6 @@
 #include <fstream>
 #include <thread>
 #include <atomic>
-#include <gflags/gflags.h>
 #ifdef YCSB_USE_GLOG
 #include <glog/logging.h>
 #endif
@@ -492,6 +491,17 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
       }
       props.SetProperty("dbname", argv[argindex]);
       argindex++;
+    } else if (strcmp(argv[argindex], "-db_path") == 0 ||
+               strcmp(argv[argindex], "-rocksdb_path") == 0) {
+      const std::string key =
+          strcmp(argv[argindex], "-db_path") == 0 ? "db_path" : "rocksdb_path";
+      argindex++;
+      if (argindex >= argc) {
+        UsageMessage(argv[0]);
+        exit(0);
+      }
+      props.SetProperty(key, argv[argindex]);
+      argindex++;
     }
     // 添加 server 参数
     else if (strcmp(argv[argindex], "-server") == 0)
@@ -699,6 +709,8 @@ void UsageMessage(const char *command) {
   cout << "Options:" << endl;
   cout << "  -threads n: execute using n threads (default: 1)" << endl;
   cout << "  -db dbname: specify the name of the DB to use (default: basic)" << endl;
+  cout << "  -db_path path: path for local direct RocksDB-style backends" << endl;
+  cout << "  -rocksdb_path path: path for local direct RocksDB backend" << endl;
   cout << "  -server server: (Deprecated) specify the server address, e.g. 127.0.0.1:50051" << endl;
   cout << "  -P propertyfile: load properties from the given file. Multiple files can" << endl;
   cout << "                   be specified, and will be processed in the order specified" << endl;

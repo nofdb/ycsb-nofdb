@@ -3,42 +3,43 @@
 
 #include "core/db.h"
 #include "core/properties.h"
-// @CS0522
-// changed to lib headers
+
 #include <rocksdb/db.h>
-#include <rocksdb/env.h>
-#include <iostream>
+#include <rocksdb/options.h>
+
 #include <string>
-#include <cstdint>
-#include <memory>
+#include <vector>
 
 namespace ycsbc
 {
     class RocksDB : public DB
     {
     public:
-        RocksDB(const char *dbPath);
+        explicit RocksDB(const utils::Properties &props);
 
         int Read(const std::string &table, const std::string &key,
-                 const std::vector<std::string> *fields, std::vector<KVPair> &result);
+                 const std::vector<std::string> *fields,
+                 std::vector<KVPair> &result) override;
 
         int Scan(const std::string &table, const std::string &key, int len,
                  const std::vector<std::string> *fields,
-                 std::vector<std::vector<KVPair>> &result);
+                 std::vector<std::vector<KVPair>> &result) override;
 
         int Update(const std::string &table, const std::string &key,
-                   std::vector<KVPair> &values);
+                   std::vector<KVPair> &values) override;
 
         int Insert(const std::string &table, const std::string &key,
-                   std::vector<KVPair> &values);
+                   std::vector<KVPair> &values) override;
 
-        int Delete(const std::string &table, const std::string &key);
+        int Delete(const std::string &table, const std::string &key) override;
 
-        ~RocksDB();
+        ~RocksDB() override;
 
     private:
-        rocksdb::DB *db_;
-        rocksdb::Iterator *it{nullptr};
+        rocksdb::DB *db_ = nullptr;
+        rocksdb::ReadOptions read_options_;
+        rocksdb::WriteOptions write_options_;
+        std::string db_path_;
     };
 
 }
