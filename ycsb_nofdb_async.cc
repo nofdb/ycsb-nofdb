@@ -1,0 +1,651 @@
+#include <cassert>
+#include <chrono>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/core_workload.h"
+#include "core/histogram.h"
+#include "core/properties.h"
+#include "core/timer.h"
+#include "core/utils.h"
+#include "db/merged_backends/direct/async_nofdb_db.h"
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::string g_export_file;
+bool g_quiet = false;
+
+struct AsyncWriteSlot {
+  ycsbc::AsyncSingleNoFDB::WriteTicket ticket;
+  bool active = false;
+  Clock::time_point start;
+};
+
+struct AsyncReadSlot {
+  ycsbc::AsyncSingleNoFDB::ReadTicket ticket;
+  bool active = false;
+  Clock::time_point start;
+  std::string key;
+  std::string value;
+};
+
+void UsageMessage(const char* command) {
+  std::cout << "Usage: " << command << " [options]\n"
+            << "Options:\n"
+            << "  -db async_single_nofdb\n"
+            << "  -threads n\n"
+            << "  -async_iodepth n | -iodepth n\n"
+            << "  -P propertyfile\n"
+            << "  -fieldlength n\n"
+            << "  -fieldcount n\n"
+            << "  -recordcount n\n"
+            << "  -operationcount n\n"
+            << "  -load_only true|false\n"
+            << "  -load_seconds n\n"
+            << "  -runtime_seconds n | -run_seconds n\n"
+            << "  -wal_buffer_size n\n"
+            << "  -nofdb_thread_num n\n"
+            << "  -nofdb_whoami n\n"
+            << "  -nofdb_db_path path\n"
+            << "  -exportfile path\n"
+            << "  -quiet true|false\n";
+}
+
+bool ParseBool(const std::string& value, bool default_value = false) {
+  if (value.empty()) {
+    return default_value;
+  }
+  std::string lowered = value;
+  for (char& ch : lowered) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lowered == "1" || lowered == "true" || lowered == "yes" ||
+         lowered == "on";
+}
+
+void CpuRelax() {
+#if defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__("pause" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
+
+const char* RequireValue(int argc, const char* argv[], int* argindex) {
+  ++(*argindex);
+  if (*argindex >= argc) {
+    UsageMessage(argv[0]);
+    std::exit(EXIT_FAILURE);
+  }
+  return argv[*argindex];
+}
+
+std::string ParseCommandLine(int argc, const char* argv[],
+                             utils::Properties* props) {
+  if (argc == 2 &&
+      (std::strcmp(argv[1], "-h") == 0 ||
+       std::strcmp(argv[1], "--help") == 0)) {
+    UsageMessage(argv[0]);
+    std::exit(EXIT_SUCCESS);
+  }
+
+  std::string filename;
+  for (int argindex = 1; argindex < argc;) {
+    const std::string arg = argv[argindex];
+    if (arg == "-threads") {
+      props->SetProperty("threadcount", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-db") {
+      props->SetProperty("dbname", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-P") {
+      const char* path = RequireValue(argc, argv, &argindex);
+      filename.assign(path);
+      std::ifstream input(path);
+      try {
+        props->Load(input);
+      } catch (const std::string& message) {
+        std::cerr << message << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      input.close();
+    } else if (arg == "-fieldlength") {
+      props->SetProperty("fieldlength", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-fieldcount") {
+      props->SetProperty("fieldcount", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-recordcount") {
+      props->SetProperty("recordcount", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-operationcount") {
+      props->SetProperty("operationcount", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-load_only") {
+      props->SetProperty("load_only", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-load_seconds") {
+      props->SetProperty("load_seconds", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-runtime_seconds" || arg == "-run_seconds") {
+      props->SetProperty("runtime_seconds",
+                         RequireValue(argc, argv, &argindex));
+    } else if (arg == "-wal_buffer_size") {
+      props->SetProperty("wal_buffer_size",
+                         RequireValue(argc, argv, &argindex));
+    } else if (arg == "-nofdb_thread_num") {
+      props->SetProperty("nofdb_thread_num",
+                         RequireValue(argc, argv, &argindex));
+    } else if (arg == "-nofdb_whoami") {
+      props->SetProperty("nofdb_whoami", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-nofdb_db_path") {
+      props->SetProperty("nofdb_db_path", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-rocksdb_path" || arg == "-db_path") {
+      props->SetProperty(arg == "-db_path" ? "db_path" : "rocksdb_path",
+                         RequireValue(argc, argv, &argindex));
+    } else if (arg == "-async_iodepth" || arg == "-iodepth") {
+      props->SetProperty("async_iodepth", RequireValue(argc, argv, &argindex));
+    } else if (arg == "-exportfile") {
+      g_export_file.assign(RequireValue(argc, argv, &argindex));
+      props->SetProperty("exportfile", g_export_file);
+    } else if (arg == "-quiet") {
+      const char* value = RequireValue(argc, argv, &argindex);
+      g_quiet = ParseBool(value);
+      props->SetProperty("quiet", value);
+    } else if (arg == "-nofdb_diag_export" ||
+               arg == "-nofdb_diag_level" ||
+               arg == "-nofdb_request_trace" ||
+               arg == "-nofdb_request_trace_sample_rate" ||
+               arg == "-nofdb_request_trace_max_events") {
+      props->SetProperty(arg.substr(1), RequireValue(argc, argv, &argindex));
+    } else if (arg == "-server" || arg == "-rdma_device" ||
+               arg == "-use_rdma" || arg == "-host" || arg == "-port" ||
+               arg == "-slaves") {
+      props->SetProperty(arg.substr(1), RequireValue(argc, argv, &argindex));
+    } else {
+      std::cerr << "Unknown option '" << arg << "'" << std::endl;
+      UsageMessage(argv[0]);
+      std::exit(EXIT_FAILURE);
+    }
+    ++argindex;
+  }
+  return filename;
+}
+
+void BuildOneValue(ycsbc::CoreWorkload* workload, std::string* key,
+                   std::string* value) {
+  *key = workload->NextSequenceKey();
+  std::vector<ycsbc::DB::KVPair> values;
+  workload->BuildValues(values);
+  if (values.size() != 1) {
+    std::cerr << "async NoFDB YCSB requires fieldcount=1, got "
+              << values.size() << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  *value = std::move(values[0].second);
+}
+
+void DrainWriteReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
+                     std::deque<size_t>* pending,
+                     std::vector<AsyncWriteSlot>* slots, Histogram* hist,
+                     size_t* completed, bool* saw_progress) {
+  db->PollWrite(thread_id, 0);
+  while (!pending->empty()) {
+    const size_t slot_index = pending->front();
+    AsyncWriteSlot& slot = (*slots)[slot_index];
+    bool ready = false;
+    ROCKSDB_NAMESPACE::Status status = db->CheckWrite(&slot.ticket, &ready);
+    if (!status.ok() && !ready) {
+      std::cerr << "async NoFDB check failed: " << status.ToString()
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!ready) {
+      break;
+    }
+    if (!status.ok()) {
+      db->ReapWrite(&slot.ticket);
+      slot.active = false;
+      pending->pop_front();
+      std::cerr << "async NoFDB write completed with error: "
+                << status.ToString() << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    const auto end = Clock::now();
+    const double duration_us =
+        std::chrono::duration_cast<std::chrono::duration<double, std::micro>>(
+            end - slot.start)
+            .count();
+    hist->Add(duration_us);
+    db->ReapWrite(&slot.ticket);
+    slot.active = false;
+    pending->pop_front();
+    ++(*completed);
+    *saw_progress = true;
+  }
+}
+
+size_t DelegateAsyncLoad(ycsbc::AsyncSingleNoFDB* db,
+                         ycsbc::CoreWorkload* workload, size_t op_count,
+                         Clock::time_point deadline, bool use_deadline,
+                         size_t iodepth, std::shared_ptr<Histogram> hist,
+                         size_t thread_id) {
+  std::vector<AsyncWriteSlot> slots(iodepth);
+  std::deque<size_t> free_slots;
+  std::deque<size_t> pending;
+  for (size_t i = 0; i < iodepth; ++i) {
+    free_slots.push_back(i);
+  }
+
+  size_t submitted = 0;
+  size_t completed = 0;
+  while ((use_deadline ? Clock::now() < deadline : submitted < op_count) ||
+         !pending.empty()) {
+    bool saw_progress = false;
+    while (!free_slots.empty() &&
+           (use_deadline ? Clock::now() < deadline : submitted < op_count)) {
+      const size_t slot_index = free_slots.front();
+      free_slots.pop_front();
+      AsyncWriteSlot& slot = slots[slot_index];
+
+      std::string key;
+      std::string value;
+      BuildOneValue(workload, &key, &value);
+      slot.start = Clock::now();
+      ROCKSDB_NAMESPACE::Status status =
+          db->SubmitPut(key, value, thread_id, &slot.ticket);
+      while (status.IsBusy()) {
+        DrainWriteReady(db, thread_id, &pending, &slots, hist.get(),
+                        &completed, &saw_progress);
+        CpuRelax();
+        status = db->SubmitPut(key, value, thread_id, &slot.ticket);
+      }
+      if (!status.ok()) {
+        std::cerr << "async NoFDB submit failed: " << status.ToString()
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+
+      slot.active = true;
+      pending.push_back(slot_index);
+      ++submitted;
+      saw_progress = true;
+    }
+
+    DrainWriteReady(db, thread_id, &pending, &slots, hist.get(), &completed,
+                    &saw_progress);
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i].active) {
+        bool already_free = false;
+        for (size_t index : free_slots) {
+          if (index == i) {
+            already_free = true;
+            break;
+          }
+        }
+        if (!already_free) {
+          free_slots.push_back(i);
+        }
+      }
+    }
+    if (!saw_progress) {
+      CpuRelax();
+    }
+  }
+  return completed;
+}
+
+struct AsyncReadResult {
+  size_t completed = 0;
+  size_t notfound = 0;
+};
+
+void DrainReadReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
+                    std::deque<size_t>* pending,
+                    std::vector<AsyncReadSlot>* slots, Histogram* hist,
+                    AsyncReadResult* result, bool* saw_progress) {
+  db->PollRead(thread_id, 0);
+  while (!pending->empty()) {
+    const size_t slot_index = pending->front();
+    AsyncReadSlot& slot = (*slots)[slot_index];
+    bool ready = false;
+    ROCKSDB_NAMESPACE::Status status = db->CheckRead(&slot.ticket, &ready);
+    if (!status.ok() && !status.IsNotFound() && !ready) {
+      std::cerr << "async NoFDB read check failed: " << status.ToString()
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!ready) {
+      break;
+    }
+    if (!status.ok() && !status.IsNotFound()) {
+      db->ReapRead(&slot.ticket);
+      slot.active = false;
+      pending->pop_front();
+      std::cerr << "async NoFDB read completed with error: "
+                << status.ToString() << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    const auto end = Clock::now();
+    const double duration_us =
+        std::chrono::duration_cast<std::chrono::duration<double, std::micro>>(
+            end - slot.start)
+            .count();
+    hist->Add(duration_us);
+    if (status.IsNotFound()) {
+      ++result->notfound;
+    }
+    db->ReapRead(&slot.ticket);
+    slot.active = false;
+    pending->pop_front();
+    ++result->completed;
+    *saw_progress = true;
+  }
+}
+
+AsyncReadResult DelegateAsyncReadRun(ycsbc::AsyncSingleNoFDB* db,
+                                     ycsbc::CoreWorkload* workload,
+                                     size_t op_count,
+                                     Clock::time_point deadline,
+                                     bool use_deadline, size_t iodepth,
+                                     std::shared_ptr<Histogram> hist,
+                                     size_t thread_id) {
+  std::vector<AsyncReadSlot> slots(iodepth);
+  std::deque<size_t> free_slots;
+  std::deque<size_t> pending;
+  for (size_t i = 0; i < iodepth; ++i) {
+    free_slots.push_back(i);
+  }
+
+  size_t submitted = 0;
+  AsyncReadResult result;
+  while ((use_deadline ? Clock::now() < deadline : submitted < op_count) ||
+         !pending.empty()) {
+    bool saw_progress = false;
+    while (!free_slots.empty() &&
+           (use_deadline ? Clock::now() < deadline : submitted < op_count)) {
+      const size_t slot_index = free_slots.front();
+      free_slots.pop_front();
+      AsyncReadSlot& slot = slots[slot_index];
+
+      slot.key = workload->NextTransactionKey();
+      slot.value.clear();
+      slot.start = Clock::now();
+      ROCKSDB_NAMESPACE::Status status =
+          db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket);
+      while (status.IsBusy()) {
+        DrainReadReady(db, thread_id, &pending, &slots, hist.get(), &result,
+                       &saw_progress);
+        CpuRelax();
+        status = db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket);
+      }
+      if (!status.ok()) {
+        std::cerr << "async NoFDB read submit failed: " << status.ToString()
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+
+      slot.active = true;
+      pending.push_back(slot_index);
+      ++submitted;
+      saw_progress = true;
+    }
+
+    DrainReadReady(db, thread_id, &pending, &slots, hist.get(), &result,
+                   &saw_progress);
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i].active) {
+        bool already_free = false;
+        for (size_t index : free_slots) {
+          if (index == i) {
+            already_free = true;
+            break;
+          }
+        }
+        if (!already_free) {
+          free_slots.push_back(i);
+        }
+      }
+    }
+    if (!saw_progress) {
+      CpuRelax();
+    }
+  }
+  return result;
+}
+
+void WriteSummary(std::ostream& out, const utils::Properties& props,
+                  const std::string& file_name, int num_threads,
+                  size_t completed, double duration_ms, const Histogram& hist,
+                  size_t load_seconds, size_t iodepth) {
+  out << "\n" << props.GetProperty("dbname", "async_single_nofdb") << '\t'
+      << file_name << '\t' << num_threads << '\n';
+  out << "# Async iodepth:\t" << iodepth << '\n';
+  out << "# Load duration (sec): " << duration_ms / 1000.0 << '\n';
+  out << "# Loading records:\t" << completed << '\n';
+  out << "# Load target duration (sec): " << load_seconds << '\n';
+  out << "# Load throughput (KOPS): " << completed / duration_ms << '\n';
+  out << hist.ToString() << '\n';
+}
+
+void WriteReadSummary(std::ostream& out, const utils::Properties& props,
+                      const std::string& file_name, int num_threads,
+                      const AsyncReadResult& result, double duration_ms,
+                      const Histogram& hist, size_t runtime_seconds,
+                      size_t iodepth,
+                      const ROCKSDB_NAMESPACE::NoFDBAsyncReadStats& stats) {
+  out << "\n" << props.GetProperty("dbname", "async_single_nofdb") << '\t'
+      << file_name << '\t' << num_threads << '\n';
+  out << "# Async read iodepth:\t" << iodepth << '\n';
+  out << "# Run read duration (sec): " << duration_ms / 1000.0 << '\n';
+  out << "# Run read operations:\t" << result.completed << '\n';
+  out << "# Run read target duration (sec): " << runtime_seconds << '\n';
+  out << "# Run read throughput (KOPS): " << result.completed / duration_ms
+      << '\n';
+  out << "# Run read notfound:\t" << result.notfound << '\n';
+  out << "# Async read submitted:\t" << stats.submitted << '\n';
+  out << "# Async read completed:\t" << stats.completed << '\n';
+  out << "# Async read memtable completed:\t" << stats.memtable_completed
+      << '\n';
+  out << "# Async read cache-value completed:\t"
+      << stats.cache_value_completed << '\n';
+  out << "# Async read lower-value submitted:\t"
+      << stats.lower_value_submitted << '\n';
+  out << "# Async read cold-table submitted:\t"
+      << stats.cold_table_submitted << '\n';
+  out << "# Async read failed:\t" << stats.failed << '\n';
+  out << hist.ToString() << '\n';
+}
+
+bool IsReadOnlyWorkload(const utils::Properties& props) {
+  const double read = std::stod(props.GetProperty(
+      ycsbc::CoreWorkload::READ_PROPORTION_PROPERTY,
+      ycsbc::CoreWorkload::READ_PROPORTION_DEFAULT));
+  const double update = std::stod(props.GetProperty(
+      ycsbc::CoreWorkload::UPDATE_PROPORTION_PROPERTY,
+      ycsbc::CoreWorkload::UPDATE_PROPORTION_DEFAULT));
+  const double insert = std::stod(props.GetProperty(
+      ycsbc::CoreWorkload::INSERT_PROPORTION_PROPERTY,
+      ycsbc::CoreWorkload::INSERT_PROPORTION_DEFAULT));
+  const double scan = std::stod(props.GetProperty(
+      ycsbc::CoreWorkload::SCAN_PROPORTION_PROPERTY,
+      ycsbc::CoreWorkload::SCAN_PROPORTION_DEFAULT));
+  const double rmw = std::stod(props.GetProperty(
+      ycsbc::CoreWorkload::READMODIFYWRITE_PROPORTION_PROPERTY,
+      ycsbc::CoreWorkload::READMODIFYWRITE_PROPORTION_DEFAULT));
+  return read == 1.0 && update == 0.0 && insert == 0.0 && scan == 0.0 &&
+         rmw == 0.0;
+}
+
+}  // namespace
+
+int main(int argc, const char* argv[]) {
+  utils::Properties props;
+  const std::string file_name = ParseCommandLine(argc, argv, &props);
+
+  const std::string dbname =
+      props.GetProperty("dbname", "async_single_nofdb");
+  if (dbname != "async_single_nofdb") {
+    std::cerr << "ycsb_nofdb_async only supports -db async_single_nofdb"
+              << std::endl;
+    return EXIT_FAILURE;
+  }
+
+  const int num_threads = std::stoi(props.GetProperty("threadcount", "1"));
+  const size_t iodepth =
+      std::stoull(props.GetProperty("async_iodepth", "1"));
+  if (num_threads <= 0 || iodepth == 0) {
+    std::cerr << "threads and async_iodepth must be positive" << std::endl;
+    return EXIT_FAILURE;
+  }
+  if (std::stoull(props.GetProperty("fieldcount",
+                                    ycsbc::CoreWorkload::FIELD_COUNT_DEFAULT)) !=
+      1) {
+    std::cerr << "ycsb_nofdb_async currently requires -fieldcount 1"
+              << std::endl;
+    return EXIT_FAILURE;
+  }
+
+  const bool load_only = ParseBool(props.GetProperty("load_only", "true"));
+  if (!load_only && !IsReadOnlyWorkload(props)) {
+    std::cerr << "ycsb_nofdb_async currently requires read-only run workload "
+              << "when -load_only false" << std::endl;
+    return EXIT_FAILURE;
+  }
+
+  ycsbc::CoreWorkload workload;
+  workload.Init(props);
+
+  const std::string default_db_path = "/tmp/nofdb_async_ycsb";
+  const std::string db_path =
+      props.GetProperty("nofdb_db_path",
+                        props.GetProperty("rocksdb_path",
+                                          props.GetProperty("db_path",
+                                                            default_db_path)));
+  const uint64_t wal_buffer_size =
+      std::stoull(props.GetProperty("wal_buffer_size", "4096"));
+  const uint64_t nofdb_thread_num =
+      std::stoull(props.GetProperty("nofdb_thread_num",
+                                    props.GetProperty("threadcount", "1")));
+  const uint64_t whoami = std::stoull(props.GetProperty("nofdb_whoami", "0"));
+
+  if (!g_quiet) {
+    std::cout << "dbname: " << dbname << '\n'
+              << "threads: " << num_threads << '\n'
+              << "async_iodepth: " << iodepth << '\n'
+              << "nofdb_thread_num: " << nofdb_thread_num << '\n'
+              << "wal_buffer_size: " << wal_buffer_size << '\n'
+              << "nofdb_db_path: " << db_path << std::endl;
+  }
+
+  ycsbc::AsyncSingleNoFDB db(db_path.c_str(), nofdb_thread_num,
+                             wal_buffer_size, whoami);
+
+  const size_t record_count =
+      std::stoull(props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY));
+  const size_t load_seconds =
+      std::stoull(props.GetProperty("load_seconds", "0"));
+  const bool use_deadline = load_seconds > 0;
+  const auto deadline = Clock::now() + std::chrono::seconds(load_seconds);
+
+  std::vector<std::future<size_t>> futures;
+  std::vector<std::shared_ptr<Histogram>> hists;
+  futures.reserve(num_threads);
+  hists.reserve(num_threads);
+
+  utils::Timer timer;
+  timer.Reset();
+  for (int i = 0; i < num_threads; ++i) {
+    auto hist = std::make_shared<Histogram>();
+    hist->Clear();
+    hists.push_back(hist);
+    const size_t per_thread_ops = record_count / num_threads +
+                                  (static_cast<size_t>(i) <
+                                           record_count % num_threads
+                                       ? 1
+                                       : 0);
+    futures.emplace_back(std::async(
+        std::launch::async, DelegateAsyncLoad, &db, &workload, per_thread_ops,
+        deadline, use_deadline, iodepth, hist, static_cast<size_t>(i)));
+  }
+
+  size_t completed = 0;
+  for (auto& future : futures) {
+    assert(future.valid());
+    completed += future.get();
+  }
+  const double duration_ms = timer.GetDurationMs();
+
+  for (size_t i = 1; i < hists.size(); ++i) {
+    hists[0]->Merge(*hists[i]);
+  }
+
+  std::unique_ptr<std::ofstream> file_out;
+  std::ostream* out = &std::cout;
+  if (!g_export_file.empty()) {
+    file_out.reset(new std::ofstream(g_export_file));
+    if (!*file_out) {
+      std::cerr << "Cannot open export file: " << g_export_file << std::endl;
+      return EXIT_FAILURE;
+    }
+    out = file_out.get();
+  }
+  WriteSummary(*out, props, file_name, num_threads, completed, duration_ms,
+               *hists[0], load_seconds, iodepth);
+
+  if (!load_only) {
+    const size_t operation_count = std::stoull(
+        props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY,
+                          std::to_string(record_count)));
+    const size_t runtime_seconds =
+        std::stoull(props.GetProperty("runtime_seconds", "0"));
+    const bool use_run_deadline = runtime_seconds > 0;
+    const auto run_deadline =
+        Clock::now() + std::chrono::seconds(runtime_seconds);
+
+    std::vector<std::future<AsyncReadResult>> read_futures;
+    std::vector<std::shared_ptr<Histogram>> read_hists;
+    read_futures.reserve(num_threads);
+    read_hists.reserve(num_threads);
+
+    timer.Reset();
+    for (int i = 0; i < num_threads; ++i) {
+      auto hist = std::make_shared<Histogram>();
+      hist->Clear();
+      read_hists.push_back(hist);
+      const size_t per_thread_ops =
+          operation_count / num_threads +
+          (static_cast<size_t>(i) < operation_count % num_threads ? 1 : 0);
+      read_futures.emplace_back(std::async(
+          std::launch::async, DelegateAsyncReadRun, &db, &workload,
+          per_thread_ops, run_deadline, use_run_deadline, iodepth, hist,
+          static_cast<size_t>(i)));
+    }
+
+    AsyncReadResult read_result;
+    for (auto& future : read_futures) {
+      assert(future.valid());
+      AsyncReadResult partial = future.get();
+      read_result.completed += partial.completed;
+      read_result.notfound += partial.notfound;
+    }
+    const double read_duration_ms = timer.GetDurationMs();
+    for (size_t i = 1; i < read_hists.size(); ++i) {
+      read_hists[0]->Merge(*read_hists[i]);
+    }
+    WriteReadSummary(*out, props, file_name, num_threads, read_result,
+                     read_duration_ms, *read_hists[0], runtime_seconds,
+                     iodepth, db.GetReadStats());
+  }
+
+#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+  std::cout.flush();
+  std::cerr.flush();
+  std::_Exit(EXIT_SUCCESS);
+#else
+  return EXIT_SUCCESS;
+#endif
+}

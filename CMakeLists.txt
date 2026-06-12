@@ -101,6 +101,24 @@ endif()
 option(YCSB_NOFDB_BACKEND "Enable NoFDB YCSB backend" ON)
 message(STATUS "*** YCSB_NOFDB_BACKEND: ${YCSB_NOFDB_BACKEND}")
 
+option(YCSB_NOFDB_ASYNC_DIRECT
+    "Build dedicated async direct NoFDB YCSB runner" OFF)
+option(USE_NOFDB_TAG "Enable direct NoFDB backend sources" ON)
+option(NOFDB_DIRECT_SINGLE_PROCESS
+    "Build NoFDB for single-process direct YCSB diagnostics" OFF)
+option(NOFDB_ENABLE_DIAGNOSTICS
+    "Enable NoFDB/YCSB diagnostics in direct runners" OFF)
+set(NOFDB_SPDK_ROOT "${NOFDB_ROOT}/deps/spdk-nofdb" CACHE PATH
+    "SPDK source root for NoFDB plugin")
+set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
+    "brpc-nofdb source root for NoFDB plugin")
+set(NOFDB_ROCKSDB_BUILD_DIR "${NOFDB_ROOT}/build/deps/rocksdb-nofdb" CACHE PATH
+    "Existing rocksdb-nofdb build dir")
+message(STATUS "*** YCSB_NOFDB_ASYNC_DIRECT: ${YCSB_NOFDB_ASYNC_DIRECT}")
+message(STATUS "*** USE_NOFDB_TAG: ${USE_NOFDB_TAG}")
+message(STATUS "*** NOFDB_DIRECT_SINGLE_PROCESS: ${NOFDB_DIRECT_SINGLE_PROCESS}")
+message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
+
 if(YCSB_NOFDB_BACKEND)
     add_compile_definitions(YCSB_NOFDB_BACKEND)
     set(NOFDB_BRPC_BUILD_SERVERS OFF CACHE BOOL "Build NoFDB brpc server binaries" FORCE)
@@ -198,5 +216,86 @@ if(YCSB_USE_GLOG)
     target_link_libraries(ycsb PRIVATE ${YCSB_GLOG_LIB})
 endif()
 
+if(YCSB_NOFDB_ASYNC_DIRECT)
+    if(NOT USE_NOFDB_TAG)
+        message(FATAL_ERROR "YCSB_NOFDB_ASYNC_DIRECT requires USE_NOFDB_TAG=ON")
+    endif()
+
+    find_package(OpenSSL REQUIRED)
+    find_library(YCSB_DIRECT_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_DIRECT_GLOG_LIB "glog library for async direct NoFDB")
+    find_library(YCSB_DIRECT_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_DIRECT_GFLAGS_LIB "gflags library for async direct NoFDB")
+    find_library(YCSB_DIRECT_SNAPPY_LIB NAMES snappy HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_DIRECT_SNAPPY_LIB "snappy library for async direct NoFDB")
+    find_library(YCSB_DIRECT_LZ4_LIB NAMES lz4 HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_DIRECT_LZ4_LIB "lz4 library for async direct NoFDB")
+    find_library(YCSB_DIRECT_ZSTD_LIB NAMES zstd HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_DIRECT_ZSTD_LIB "zstd library for async direct NoFDB")
+
+    set(NOFDB_ROCKSDB_IMPORTED_LIB "${NOFDB_ROCKSDB_BUILD_DIR}/librocksdb.a")
+    if(EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}")
+        if(NOT TARGET rocksdb_nofdb)
+            add_library(rocksdb_nofdb STATIC IMPORTED)
+            set_target_properties(rocksdb_nofdb PROPERTIES
+                IMPORTED_LOCATION "${NOFDB_ROCKSDB_IMPORTED_LIB}"
+                INTERFACE_INCLUDE_DIRECTORIES
+                    "${NOFDB_ROOT}/deps/rocksdb-nofdb/include;${NOFDB_ROOT}/deps/rocksdb-nofdb")
+        endif()
+        include("${NOFDB_ROOT}/deps/rocksdb-nofdb/db/nofdb/table/cmake/FindSPDK.cmake")
+        set(NOFDB_ROCKSDB_TARGET rocksdb_nofdb)
+    else()
+        if(NOT DEFINED SPDK_LIBRARY_DEPENDENCIES)
+            include("${NOFDB_ROOT}/deps/rocksdb-nofdb/db/nofdb/table/cmake/FindSPDK.cmake")
+        endif()
+        set(NOFDB_PLUGIN ON CACHE BOOL "allow the NoFDB plugin" FORCE)
+        set(NOFDB_ENABLE_DIAGNOSTICS "${NOFDB_ENABLE_DIAGNOSTICS}" CACHE BOOL
+            "Enable NoFDB diagnostics" FORCE)
+        set(NOFDB_DIRECT_SINGLE_PROCESS "${NOFDB_DIRECT_SINGLE_PROCESS}" CACHE BOOL
+            "Build NoFDB direct single-process mode" FORCE)
+        add_subdirectory("${NOFDB_ROOT}/deps/rocksdb-nofdb"
+            "${CMAKE_BINARY_DIR}/rocksdb-nofdb")
+        set(NOFDB_ROCKSDB_TARGET rocksdb)
+    endif()
+
+    add_executable(ycsb_nofdb_async
+        ycsb_nofdb_async.cc
+        db/merged_backends/direct/async_nofdb_db.cc
+        core/core_workload.cc
+        core/histogram.cc
+    )
+    target_include_directories(ycsb_nofdb_async PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${NOFDB_ROOT}/deps/rocksdb-nofdb/include"
+        "${NOFDB_ROOT}/deps/rocksdb-nofdb")
+    target_compile_definitions(ycsb_nofdb_async PRIVATE
+        YCSB_NOFDB_ASYNC_DIRECT
+        USE_NOFDB_TAG
+        NOFDB_PLUGIN_ENABLED)
+    if(NOFDB_ENABLE_DIAGNOSTICS)
+        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_ENABLE_DIAGNOSTICS)
+    endif()
+    if(NOFDB_DIRECT_SINGLE_PROCESS)
+        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_DIRECT_SINGLE_PROCESS)
+    endif()
+    target_link_libraries(ycsb_nofdb_async PRIVATE
+        TBB::tbb
+        ${NOFDB_ROCKSDB_TARGET}
+        ${SPDK_LIBRARY_DEPENDENCIES}
+        ${YCSB_DIRECT_GLOG_LIB}
+        ${YCSB_DIRECT_GFLAGS_LIB}
+        ${YCSB_DIRECT_SNAPPY_LIB}
+        ${YCSB_DIRECT_LZ4_LIB}
+        ${YCSB_DIRECT_ZSTD_LIB}
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+        dl
+        rt
+        z)
+endif()
+
 message(STATUS "NOFDB_ROOT: ${NOFDB_ROOT}")
 message(STATUS "NOFDB_DEPS_PREFIX: ${NOFDB_DEPS_PREFIX}")
+message(STATUS "NOFDB_ROCKSDB_BUILD_DIR: ${NOFDB_ROCKSDB_BUILD_DIR}")
+message(STATUS "NOFDB_SPDK_ROOT: ${NOFDB_SPDK_ROOT}")
