@@ -8,6 +8,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +26,10 @@ using Clock = std::chrono::steady_clock;
 
 std::string g_export_file;
 bool g_quiet = false;
+
+[[noreturn]] void FailWorker(const std::string& message) {
+  throw std::runtime_error(message);
+}
 
 struct AsyncWriteSlot {
   ycsbc::AsyncSingleNoFDB::WriteTicket ticket;
@@ -185,9 +190,8 @@ void BuildOneValue(ycsbc::CoreWorkload* workload, std::string* key,
   std::vector<ycsbc::DB::KVPair> values;
   workload->BuildValues(values);
   if (values.size() != 1) {
-    std::cerr << "async NoFDB YCSB requires fieldcount=1, got "
-              << values.size() << std::endl;
-    std::exit(EXIT_FAILURE);
+    FailWorker("async NoFDB YCSB requires fieldcount=1, got " +
+               std::to_string(values.size()));
   }
   *value = std::move(values[0].second);
 }
@@ -203,9 +207,7 @@ void DrainWriteReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
     bool ready = false;
     ROCKSDB_NAMESPACE::Status status = db->CheckWrite(&slot.ticket, &ready);
     if (!status.ok() && !ready) {
-      std::cerr << "async NoFDB check failed: " << status.ToString()
-                << std::endl;
-      std::exit(EXIT_FAILURE);
+      FailWorker("async NoFDB check failed: " + status.ToString());
     }
     if (!ready) {
       break;
@@ -214,9 +216,8 @@ void DrainWriteReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
       db->ReapWrite(&slot.ticket);
       slot.active = false;
       pending->pop_front();
-      std::cerr << "async NoFDB write completed with error: "
-                << status.ToString() << std::endl;
-      std::exit(EXIT_FAILURE);
+      FailWorker("async NoFDB write completed with error: " +
+                 status.ToString());
     }
     const auto end = Clock::now();
     const double duration_us =
@@ -268,9 +269,7 @@ size_t DelegateAsyncLoad(ycsbc::AsyncSingleNoFDB* db,
         status = db->SubmitPut(key, value, thread_id, &slot.ticket);
       }
       if (!status.ok()) {
-        std::cerr << "async NoFDB submit failed: " << status.ToString()
-                  << std::endl;
-        std::exit(EXIT_FAILURE);
+        FailWorker("async NoFDB submit failed: " + status.ToString());
       }
 
       slot.active = true;
@@ -318,9 +317,7 @@ void DrainReadReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
     bool ready = false;
     ROCKSDB_NAMESPACE::Status status = db->CheckRead(&slot.ticket, &ready);
     if (!status.ok() && !status.IsNotFound() && !ready) {
-      std::cerr << "async NoFDB read check failed: " << status.ToString()
-                << std::endl;
-      std::exit(EXIT_FAILURE);
+      FailWorker("async NoFDB read check failed: " + status.ToString());
     }
     if (!ready) {
       break;
@@ -329,9 +326,8 @@ void DrainReadReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
       db->ReapRead(&slot.ticket);
       slot.active = false;
       pending->pop_front();
-      std::cerr << "async NoFDB read completed with error: "
-                << status.ToString() << std::endl;
-      std::exit(EXIT_FAILURE);
+      FailWorker("async NoFDB read completed with error: " +
+                 status.ToString());
     }
     const auto end = Clock::now();
     const double duration_us =
@@ -387,9 +383,7 @@ AsyncReadResult DelegateAsyncReadRun(ycsbc::AsyncSingleNoFDB* db,
         status = db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket);
       }
       if (!status.ok()) {
-        std::cerr << "async NoFDB read submit failed: " << status.ToString()
-                  << std::endl;
-        std::exit(EXIT_FAILURE);
+        FailWorker("async NoFDB read submit failed: " + status.ToString());
       }
 
       slot.active = true;
@@ -580,9 +574,22 @@ int main(int argc, const char* argv[]) {
   }
 
   size_t completed = 0;
+  bool load_failed = false;
+  std::string load_error;
   for (auto& future : futures) {
     assert(future.valid());
-    completed += future.get();
+    try {
+      completed += future.get();
+    } catch (const std::exception& e) {
+      load_failed = true;
+      if (load_error.empty()) {
+        load_error = e.what();
+      }
+    }
+  }
+  if (load_failed) {
+    std::cerr << load_error << std::endl;
+    return EXIT_FAILURE;
   }
   const double duration_ms = timer.GetDurationMs();
 
@@ -633,11 +640,24 @@ int main(int argc, const char* argv[]) {
     }
 
     AsyncReadResult read_result;
+    bool read_failed = false;
+    std::string read_error;
     for (auto& future : read_futures) {
       assert(future.valid());
-      AsyncReadResult partial = future.get();
-      read_result.completed += partial.completed;
-      read_result.notfound += partial.notfound;
+      try {
+        AsyncReadResult partial = future.get();
+        read_result.completed += partial.completed;
+        read_result.notfound += partial.notfound;
+      } catch (const std::exception& e) {
+        read_failed = true;
+        if (read_error.empty()) {
+          read_error = e.what();
+        }
+      }
+    }
+    if (read_failed) {
+      std::cerr << read_error << std::endl;
+      return EXIT_FAILURE;
     }
     const double read_duration_ms = timer.GetDurationMs();
     for (size_t i = 1; i < read_hists.size(); ++i) {
