@@ -648,6 +648,11 @@ int main(int argc, const char* argv[]) {
                      iodepth, db.GetReadStats());
   }
 
+  out->flush();
+  if (file_out) {
+    file_out->close();
+  }
+
 #ifdef NOFDB_DIRECT_SINGLE_PROCESS
   std::cout.flush();
   std::cerr.flush();
