@@ -31,7 +31,7 @@ AsyncSingleNoFDB::AsyncSingleNoFDB(const char* db_path, uint64_t thread_num,
     std::exit(EXIT_FAILURE);
   }
 
-  nofdb_ = dynamic_cast<ROCKSDB_NAMESPACE::NoFDBImpl*>(db_);
+  nofdb_ = static_cast<ROCKSDB_NAMESPACE::NoFDBImpl*>(db_);
   if (nofdb_ == nullptr) {
     std::cerr << "Opened DB is not a NoFDBImpl; async direct YCSB requires "
                  "rocksdb-nofdb with use_nofdb_impl=true"
