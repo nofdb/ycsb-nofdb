@@ -58,6 +58,7 @@ class AsyncSingleNoFDB {
   uint32_t PollRead(uint64_t thread_id, uint32_t budget = 0);
   ROCKSDB_NAMESPACE::NoFDBAsyncReadStats GetReadStats() const;
   ROCKSDB_NAMESPACE::NoFDBWriteByteStats GetWriteByteStatsForExport();
+  NoFIOEngineBreakdownStats GetIOEngineBreakdownStatsForExport(bool reset);
 
   ROCKSDB_NAMESPACE::Status Check(Ticket* ticket, bool* ready) {
     return CheckWrite(ticket, ready);

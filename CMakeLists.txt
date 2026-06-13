@@ -119,6 +119,8 @@ option(NOFDB_DIRECT_SINGLE_PROCESS
     "Build NoFDB for single-process direct YCSB diagnostics" OFF)
 option(NOFDB_ENABLE_DIAGNOSTICS
     "Enable NoFDB/YCSB diagnostics in direct runners" OFF)
+option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
+    "Enable source-aware NoFDB io engine traffic counter export" OFF)
 set(NOFDB_SPDK_ROOT "${NOFDB_ROOT}/deps/spdk-nofdb" CACHE PATH
     "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
@@ -129,6 +131,7 @@ message(STATUS "*** YCSB_NOFDB_ASYNC_DIRECT: ${YCSB_NOFDB_ASYNC_DIRECT}")
 message(STATUS "*** USE_NOFDB_TAG: ${USE_NOFDB_TAG}")
 message(STATUS "*** NOFDB_DIRECT_SINGLE_PROCESS: ${NOFDB_DIRECT_SINGLE_PROCESS}")
 message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
+message(STATUS "*** NOFDB_IO_ENGINE_BREAKDOWN_STATS: ${NOFDB_IO_ENGINE_BREAKDOWN_STATS}")
 
 if(YCSB_NOFDB_BACKEND)
     add_compile_definitions(YCSB_NOFDB_BACKEND)
@@ -399,6 +402,8 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
             "Enable NoFDB diagnostics" FORCE)
         set(NOFDB_DIRECT_SINGLE_PROCESS "${NOFDB_DIRECT_SINGLE_PROCESS}" CACHE BOOL
             "Build NoFDB direct single-process mode" FORCE)
+        set(NOFDB_IO_ENGINE_BREAKDOWN_STATS "${NOFDB_IO_ENGINE_BREAKDOWN_STATS}" CACHE BOOL
+            "Enable source-aware NoFDB io engine traffic counters" FORCE)
         add_subdirectory("${NOFDB_ROOT}/deps/rocksdb-nofdb"
             "${CMAKE_BINARY_DIR}/rocksdb-nofdb")
         set(NOFDB_ROCKSDB_TARGET rocksdb)
@@ -425,6 +430,9 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
     endif()
     if(NOFDB_DIRECT_SINGLE_PROCESS)
         target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_DIRECT_SINGLE_PROCESS)
+    endif()
+    if(NOFDB_IO_ENGINE_BREAKDOWN_STATS)
+        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_IO_ENGINE_BREAKDOWN_STATS)
     endif()
     target_link_libraries(ycsb_nofdb_async PRIVATE
         TBB::tbb

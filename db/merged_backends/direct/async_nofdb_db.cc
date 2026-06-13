@@ -141,6 +141,11 @@ AsyncSingleNoFDB::GetWriteByteStatsForExport() {
   return nofdb_->GetWriteByteStatsForExport();
 }
 
+NoFIOEngineBreakdownStats
+AsyncSingleNoFDB::GetIOEngineBreakdownStatsForExport(bool reset) {
+  return nofdb_->GetIOEngineBreakdownStatsForExport(reset);
+}
+
 }  // namespace ycsbc
 
 #endif  // YCSB_NOFDB_ASYNC_DIRECT

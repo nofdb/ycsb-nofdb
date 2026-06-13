@@ -26,6 +26,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 std::string g_export_file;
+std::string g_ioengine_export_file;
 bool g_quiet = false;
 
 [[noreturn]] void FailWorker(const std::string& message) {
@@ -69,6 +70,7 @@ void UsageMessage(const char* command) {
             << "  -nofdb_db_path path\n"
             << "  -nofdb_force_fresh true|false\n"
             << "  -exportfile path\n"
+            << "  -nofdb_ioengine_export path\n"
             << "  -quiet true|false\n";
 }
 
@@ -180,6 +182,9 @@ std::string ParseCommandLine(int argc, const char* argv[],
     } else if (arg == "-exportfile") {
       g_export_file.assign(RequireValue(argc, argv, &argindex));
       props->SetProperty("exportfile", g_export_file);
+    } else if (arg == "-nofdb_ioengine_export") {
+      g_ioengine_export_file.assign(RequireValue(argc, argv, &argindex));
+      props->SetProperty("nofdb_ioengine_export", g_ioengine_export_file);
     } else if (arg == "-quiet") {
       const char* value = RequireValue(argc, argv, &argindex);
       g_quiet = ParseBool(value);
@@ -474,6 +479,44 @@ void WriteReadSummary(std::ostream& out, const utils::Properties& props,
   out << hist.ToString() << '\n';
 }
 
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+void WriteIOEngineBreakdownCSV(const std::string& path, const char* phase,
+                               double duration_sec, uint64_t user_ops,
+                               uint64_t user_bytes,
+                               const NoFIOEngineBreakdownStats& stats,
+                               bool append) {
+  if (path.empty()) {
+    return;
+  }
+  std::ofstream out(
+      path, append ? std::ios::app : (std::ios::out | std::ios::trunc));
+  if (!out) {
+    throw std::runtime_error("Cannot open NoFDB ioengine export file: " + path);
+  }
+  if (!append) {
+    out << "phase,duration_sec,user_ops,user_bytes,direction,source,"
+        << "submitted_ops,submitted_bytes,completed_ops,completed_bytes,"
+        << "failed_ops\n";
+  }
+  out << std::setprecision(12);
+  for (size_t direction = 0;
+       direction < NoFIOEngineBreakdownStats::kDirectionCount; ++direction) {
+    const char* direction_name = direction == 0 ? "write" : "read";
+    for (size_t source = 0; source < NoFIOEngineBreakdownStats::kSourceCount;
+         ++source) {
+      const auto source_enum = static_cast<NoFIOEngineSource>(source);
+      const NoFIOEngineCounter& counter = stats.counters[direction][source];
+      out << phase << ',' << duration_sec << ',' << user_ops << ','
+          << user_bytes << ',' << direction_name << ','
+          << NoFIOEngineSourceName(source_enum) << ','
+          << counter.submitted_ops << ',' << counter.submitted_bytes << ','
+          << counter.completed_ops << ',' << counter.completed_bytes << ','
+          << counter.failed_ops << '\n';
+    }
+  }
+}
+#endif
+
 bool IsReadOnlyWorkload(const utils::Properties& props) {
   const double read = std::stod(props.GetProperty(
       ycsbc::CoreWorkload::READ_PROPORTION_PROPERTY,
@@ -567,12 +610,24 @@ int main(int argc, const char* argv[]) {
                              wal_buffer_size, whoami, nofdb_force_fresh,
                              backend_mode);
 
+  const uint64_t field_length =
+      std::stoull(props.GetProperty("fieldlength",
+                                    ycsbc::CoreWorkload::FIELD_LENGTH_DEFAULT));
+  const uint64_t field_count =
+      std::stoull(props.GetProperty("fieldcount",
+                                    ycsbc::CoreWorkload::FIELD_COUNT_DEFAULT));
+  const uint64_t user_bytes_per_op = field_length * field_count;
+
   const size_t record_count =
       std::stoull(props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY));
   const size_t load_seconds =
       std::stoull(props.GetProperty("load_seconds", "0"));
   const bool use_deadline = load_seconds > 0;
   const auto deadline = Clock::now() + std::chrono::seconds(load_seconds);
+
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  db.GetIOEngineBreakdownStatsForExport(true);
+#endif
 
   std::vector<std::future<size_t>> futures;
   std::vector<std::shared_ptr<Histogram>> hists;
@@ -632,6 +687,13 @@ int main(int argc, const char* argv[]) {
   WriteSummary(*out, props, file_name, num_threads, completed, duration_ms,
                *hists[0], load_seconds, iodepth);
 
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  WriteIOEngineBreakdownCSV(
+      g_ioengine_export_file, "load", duration_ms / 1000.0, completed,
+      completed * user_bytes_per_op,
+      db.GetIOEngineBreakdownStatsForExport(true), false);
+#endif
+
   if (!load_only) {
     const size_t operation_count = std::stoull(
         props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY,
@@ -688,6 +750,12 @@ int main(int argc, const char* argv[]) {
     WriteReadSummary(*out, props, file_name, num_threads, read_result,
                      read_duration_ms, *read_hists[0], runtime_seconds,
                      iodepth, db.GetReadStats());
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+    WriteIOEngineBreakdownCSV(
+        g_ioengine_export_file, "read", read_duration_ms / 1000.0,
+        read_result.completed, read_result.completed * user_bytes_per_op,
+        db.GetIOEngineBreakdownStatsForExport(true), true);
+#endif
   }
 
   out->flush();
