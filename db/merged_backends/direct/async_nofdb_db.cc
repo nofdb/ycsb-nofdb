@@ -136,6 +136,11 @@ ROCKSDB_NAMESPACE::NoFDBAsyncReadStats AsyncSingleNoFDB::GetReadStats() const {
   return nofdb_->GetAsyncReadStats();
 }
 
+ROCKSDB_NAMESPACE::NoFDBWriteByteStats
+AsyncSingleNoFDB::GetWriteByteStatsForExport() {
+  return nofdb_->GetWriteByteStatsForExport();
+}
+
 }  // namespace ycsbc
 
 #endif  // YCSB_NOFDB_ASYNC_DIRECT

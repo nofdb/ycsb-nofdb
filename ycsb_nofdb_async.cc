@@ -6,6 +6,7 @@
 #include <deque>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -695,6 +696,23 @@ int main(int argc, const char* argv[]) {
   }
 
 #ifdef NOFDB_DIRECT_SINGLE_PROCESS
+  const auto write_stats = db.GetWriteByteStatsForExport();
+  std::cerr << "Client Write Bytes: " << write_stats.client_write_bytes
+            << std::endl;
+  std::cerr << "Wal Write Bytes: " << write_stats.wal_write_bytes
+            << std::endl;
+  std::cerr << "Flush Write Bytes: " << write_stats.flush_write_bytes
+            << std::endl;
+  std::cerr << "Compaction Write Bytes: "
+            << write_stats.compaction_write_bytes << std::endl;
+  std::cerr << "All Disk Write Bytes: " << write_stats.all_disk_write_bytes
+            << std::endl;
+  if (write_stats.client_write_bytes != 0) {
+    std::cerr << "Write Amplification: " << std::setprecision(8)
+              << write_stats.WriteAmplification() << std::endl;
+  } else {
+    std::cerr << "Write Amplification: nullptr" << std::endl;
+  }
   std::cout.flush();
   std::cerr.flush();
   std::_Exit(EXIT_SUCCESS);
