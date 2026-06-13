@@ -22,6 +22,9 @@
 #ifdef YCSB_DIRECT_ROCKSDB_BACKEND
 #include "db/merged_backends/direct/rocksdb_db.h"
 #endif
+#ifdef YCSB_BLOBFS_ROCKSDB_BACKEND
+#include "db/merged_backends/direct/blobfs_rocksdb_db.h"
+#endif
 
 using namespace std;
 using ycsbc::DB;
@@ -49,6 +52,13 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
     return new RocksDB(props);
 #else
   } else if (props["dbname"] == "rocksdb") {
+    return nullptr;
+#endif
+#ifdef YCSB_BLOBFS_ROCKSDB_BACKEND
+  } else if (props["dbname"] == "rocksdb_blobfs") {
+    return new BlobfsRocksDB(props);
+#else
+  } else if (props["dbname"] == "rocksdb_blobfs") {
     return nullptr;
 #endif
 #ifdef YCSB_NOFDB_BACKEND

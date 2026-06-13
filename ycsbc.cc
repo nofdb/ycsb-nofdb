@@ -186,6 +186,8 @@ int main(const int argc, const char *argv[]) {
   }
 
   const int num_threads = stoi(props.GetProperty("threadcount", "1"));
+  const size_t phase_pause_seconds =
+      std::stoul(props.GetProperty("phase_pause_seconds", "10"));
   
   ycsbc::CoreWorkload *wl = nullptr;
 #ifdef TWITTER_TRACE
@@ -218,6 +220,7 @@ int main(const int argc, const char *argv[]) {
   std::cout << "load_seconds: " << props.GetProperty("load_seconds", "0") << std::endl;
   std::cout << "load_only: " << props.GetProperty("load_only", "false") << std::endl;
   std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
+  std::cout << "phase_pause_seconds: " << phase_pause_seconds << std::endl;
   std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
 #endif
 
@@ -340,10 +343,9 @@ int main(const int argc, const char *argv[]) {
     return 0;
   }
 
-  // Load 与 Run 之间停 30 秒
-  std::cout << "Waiting 30s before performing transactions......" << std::endl;
-  // std::cout << "Skipped Load Stage, waiting 30s......" << std::endl;
-  std::this_thread::sleep_for(std::chrono::seconds(30));
+  std::cout << "Waiting " << phase_pause_seconds
+            << "s before performing transactions......" << std::endl;
+  std::this_thread::sleep_for(std::chrono::seconds(phase_pause_seconds));
   std::cout << "Starting performing transactions......" << std::endl << std::endl;
 
   // Peforms transactions
@@ -599,6 +601,17 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("load_only", argv[argindex]);
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-phase_pause_seconds") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("phase_pause_seconds", argv[argindex]);
+        argindex++;
+    }
     // 添加 requestdistribution 参数
     else if (strcmp(argv[argindex], "-requestdistribution") == 0)
     {
@@ -721,6 +734,7 @@ void UsageMessage(const char *command) {
   cout << "  -load_seconds: load records for n seconds when n > 0" << endl;
   cout << "  -load_only: true or false; skip transaction run stage when true" << endl;
   cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
+  cout << "  -phase_pause_seconds: wait n seconds between load and run stages (default: 10)" << endl;
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
   cout << "  -use_rdma: true or false for bRPC channel RDMA transport" << endl;
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;

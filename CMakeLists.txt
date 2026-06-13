@@ -79,6 +79,13 @@ option(YCSB_DIRECT_ROCKSDB_BACKEND
     "Enable local native RocksDB YCSB backend for filesystem baselines" OFF)
 message(STATUS "*** YCSB_DIRECT_ROCKSDB_BACKEND: ${YCSB_DIRECT_ROCKSDB_BACKEND}")
 
+option(YCSB_BLOBFS_ROCKSDB_BACKEND
+    "Enable local RocksDB backend backed by SPDK BlobFS Env" OFF)
+message(STATUS "*** YCSB_BLOBFS_ROCKSDB_BACKEND: ${YCSB_BLOBFS_ROCKSDB_BACKEND}")
+option(YCSB_BLOBFS_ROCKSDB_NO_RTTI
+    "Build BlobFS RocksDB backend without RTTI to match the default RocksDB static library" ON)
+message(STATUS "*** YCSB_BLOBFS_ROCKSDB_NO_RTTI: ${YCSB_BLOBFS_ROCKSDB_NO_RTTI}")
+
 find_package(TBB QUIET)
 if(NOT TARGET TBB::tbb)
     find_path(TBB_INCLUDE_DIR
@@ -205,6 +212,66 @@ if(YCSB_DIRECT_ROCKSDB_BACKEND)
     list(APPEND YCSB_SOURCES db/merged_backends/direct/rocksdb_db.cc)
 endif()
 
+if(YCSB_BLOBFS_ROCKSDB_BACKEND)
+    if(NOT YCSB_DIRECT_ROCKSDB_BACKEND)
+        message(FATAL_ERROR
+            "YCSB_BLOBFS_ROCKSDB_BACKEND requires YCSB_DIRECT_ROCKSDB_BACKEND=ON")
+    endif()
+    if(NOT EXISTS "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
+        message(FATAL_ERROR
+            "SPDK BlobFS RocksDB Env source not found: "
+            "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
+    endif()
+
+    find_package(PkgConfig REQUIRED)
+    set(YCSB_SPDK_PKG_CONFIG_PATH "${NOFDB_SPDK_ROOT}/build/lib/pkgconfig")
+    if(NOT IS_DIRECTORY "${YCSB_SPDK_PKG_CONFIG_PATH}")
+        message(FATAL_ERROR
+            "SPDK pkg-config directory not found: ${YCSB_SPDK_PKG_CONFIG_PATH}. "
+            "Build deps/spdk-nofdb before enabling YCSB_BLOBFS_ROCKSDB_BACKEND.")
+    endif()
+    set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${YCSB_SPDK_PKG_CONFIG_PATH}")
+    execute_process(
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --cflags
+            spdk_event spdk_event_bdev spdk_env_dpdk
+        OUTPUT_VARIABLE YCSB_SPDK_CFLAGS_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE YCSB_SPDK_CFLAGS_RESULT)
+    execute_process(
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --libs
+            spdk_event spdk_event_bdev spdk_env_dpdk
+        OUTPUT_VARIABLE YCSB_SPDK_LIBS_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE YCSB_SPDK_LIBS_RESULT)
+    execute_process(
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --libs --static spdk_syslibs
+        OUTPUT_VARIABLE YCSB_SPDK_SYSLIBS_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE YCSB_SPDK_SYSLIBS_RESULT)
+    if(NOT YCSB_SPDK_CFLAGS_RESULT EQUAL 0 OR
+       NOT YCSB_SPDK_LIBS_RESULT EQUAL 0 OR
+       NOT YCSB_SPDK_SYSLIBS_RESULT EQUAL 0)
+        message(FATAL_ERROR
+            "pkg-config failed for SPDK BlobFS linkage. "
+            "PKG_CONFIG_PATH=${YCSB_SPDK_PKG_CONFIG_PATH}")
+    endif()
+    separate_arguments(YCSB_SPDK_CFLAGS UNIX_COMMAND "${YCSB_SPDK_CFLAGS_RAW}")
+    separate_arguments(YCSB_SPDK_LIBS UNIX_COMMAND "${YCSB_SPDK_LIBS_RAW}")
+    separate_arguments(YCSB_SPDK_SYSLIBS UNIX_COMMAND "${YCSB_SPDK_SYSLIBS_RAW}")
+    set(YCSB_SPDK_LINK_LIBS
+        -Wl,--whole-archive
+        -Wl,-Bstatic
+        ${YCSB_SPDK_LIBS}
+        -Wl,-Bdynamic
+        -Wl,--no-whole-archive
+        ${YCSB_SPDK_SYSLIBS})
+
+    list(APPEND YCSB_SOURCES
+        db/merged_backends/direct/blobfs_rocksdb_db.cc
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
+        "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
+endif()
+
 add_executable(ycsb ycsbc.cc ${YCSB_SOURCES})
 
 target_include_directories(ycsb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -221,6 +288,24 @@ endif()
 if(YCSB_DIRECT_ROCKSDB_BACKEND)
     target_compile_definitions(ycsb PRIVATE YCSB_DIRECT_ROCKSDB_BACKEND)
     target_include_directories(ycsb PRIVATE "${YCSB_DIRECT_ROCKSDB_INCLUDE_DIR}")
+endif()
+
+if(YCSB_BLOBFS_ROCKSDB_BACKEND)
+    target_compile_definitions(ycsb PRIVATE YCSB_BLOBFS_ROCKSDB_BACKEND)
+    target_compile_options(ycsb PRIVATE ${YCSB_SPDK_CFLAGS})
+    target_include_directories(ycsb
+        PRIVATE
+            "${NOFDB_ROOT}"
+            "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/include"
+            "${NOFDB_ROOT}/src/storage/replicated_bdev/include"
+            "${NOFDB_ROOT}/src/storage/replicated_bdev/src/spdk"
+            "${NOFDB_SPDK_ROOT}/include"
+    )
+    if(YCSB_BLOBFS_ROCKSDB_NO_RTTI)
+        set_source_files_properties(
+            "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc"
+            PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+    endif()
 endif()
 
 target_link_libraries(ycsb
@@ -259,6 +344,13 @@ if(YCSB_DIRECT_ROCKSDB_BACKEND)
     if(UNIX AND NOT APPLE)
         target_link_libraries(ycsb PRIVATE dl rt)
     endif()
+endif()
+
+if(YCSB_BLOBFS_ROCKSDB_BACKEND)
+    target_link_libraries(ycsb
+        PRIVATE
+            ${YCSB_SPDK_LINK_LIBS}
+    )
 endif()
 
 if(YCSB_USE_GLOG)
