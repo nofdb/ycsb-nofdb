@@ -198,10 +198,23 @@ void CoreWorkload::BuildValues(std::vector<ycsbc::DB::KVPair> &values) {
   }
 }
 
+void CoreWorkload::BuildSingleValue(std::string* value) {
+  if (value == nullptr) {
+    return;
+  }
+  value->assign(field_len_generator_->Next(), utils::RandomPrintChar());
+}
+
+void CoreWorkload::BuildSingleRecord(std::string* key, std::string* value) {
+  if (key != nullptr) {
+    *key = NextSequenceKey();
+  }
+  BuildSingleValue(value);
+}
+
 void CoreWorkload::BuildUpdate(std::vector<ycsbc::DB::KVPair> &update) {
   ycsbc::DB::KVPair pair;
   pair.first.append(NextFieldName());
   pair.second.append(field_len_generator_->Next(), utils::RandomPrintChar());
   update.push_back(pair);
 }
-

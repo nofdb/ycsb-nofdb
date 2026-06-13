@@ -148,6 +148,8 @@ class CoreWorkload {
   
   virtual void BuildValues(std::vector<ycsbc::DB::KVPair> &values);
   virtual void BuildUpdate(std::vector<ycsbc::DB::KVPair> &update);
+  virtual void BuildSingleValue(std::string* value);
+  virtual void BuildSingleRecord(std::string* key, std::string* value);
   
   virtual std::string NextTable() { return table_name_; }
   virtual std::string NextSequenceKey(); /// Used for loading data

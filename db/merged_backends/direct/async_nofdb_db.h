@@ -18,13 +18,24 @@ namespace ycsbc {
 
 class AsyncSingleNoFDB {
  public:
-  using WriteTicket = ROCKSDB_NAMESPACE::NoFDBAsyncWriteTicket;
+  enum class BackendMode {
+    kDirect,
+    kQueued,
+  };
+
+  struct WriteTicket {
+    BackendMode mode = BackendMode::kDirect;
+    ROCKSDB_NAMESPACE::NoFDBAsyncWriteTicket direct;
+    ROCKSDB_NAMESPACE::NoFDBQueuedWriteTicket queued;
+  };
+
   using ReadTicket = ROCKSDB_NAMESPACE::NoFDBAsyncReadTicket;
   using Ticket = WriteTicket;
 
   AsyncSingleNoFDB(const char* db_path, uint64_t thread_num,
                    uint64_t wal_buffer_size = 4096, uint64_t whoami = 0,
-                   bool force_fresh = false);
+                   bool force_fresh = false,
+                   BackendMode backend_mode = BackendMode::kDirect);
   ~AsyncSingleNoFDB();
 
   AsyncSingleNoFDB(const AsyncSingleNoFDB&) = delete;
@@ -59,6 +70,7 @@ class AsyncSingleNoFDB {
  private:
   ROCKSDB_NAMESPACE::DB* db_ = nullptr;
   ROCKSDB_NAMESPACE::NoFDBImpl* nofdb_ = nullptr;
+  BackendMode backend_mode_ = BackendMode::kDirect;
 };
 
 }  // namespace ycsbc

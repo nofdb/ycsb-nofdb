@@ -10,7 +10,9 @@ namespace ycsbc {
 
 AsyncSingleNoFDB::AsyncSingleNoFDB(const char* db_path, uint64_t thread_num,
                                    uint64_t wal_buffer_size, uint64_t whoami,
-                                   bool force_fresh) {
+                                   bool force_fresh,
+                                   BackendMode backend_mode)
+    : backend_mode_(backend_mode) {
   std::filesystem::create_directories(db_path);
 
   ROCKSDB_NAMESPACE::DBOptions db_options;
@@ -47,27 +49,61 @@ AsyncSingleNoFDB::~AsyncSingleNoFDB() { delete db_; }
 ROCKSDB_NAMESPACE::Status AsyncSingleNoFDB::SubmitPut(
     const std::string& key, const std::string& value, uint64_t thread_id,
     WriteTicket* ticket) {
+  if (ticket == nullptr) {
+    return ROCKSDB_NAMESPACE::Status::InvalidArgument(
+        "invalid async NoFDB write ticket");
+  }
   ROCKSDB_NAMESPACE::WriteOptions options;
   options.sync = false;
+  ticket->mode = backend_mode_;
+  if (backend_mode_ == BackendMode::kQueued) {
+    return nofdb_->SubmitQueuedPut(options, ROCKSDB_NAMESPACE::Slice(key),
+                                   ROCKSDB_NAMESPACE::Slice(value), thread_id,
+                                   &ticket->queued);
+  }
   return nofdb_->SubmitAsyncPut(options, ROCKSDB_NAMESPACE::Slice(key),
                                 ROCKSDB_NAMESPACE::Slice(value), thread_id,
-                                ticket);
+                                &ticket->direct);
 }
 
 ROCKSDB_NAMESPACE::Status AsyncSingleNoFDB::CheckWrite(WriteTicket* ticket,
                                                        bool* ready) {
-  return nofdb_->CheckAsyncWrite(ticket, ready);
+  if (ticket == nullptr) {
+    return ROCKSDB_NAMESPACE::Status::InvalidArgument(
+        "invalid async NoFDB write ticket");
+  }
+  if (ticket->mode == BackendMode::kQueued) {
+    return nofdb_->CheckQueuedWrite(&ticket->queued, ready);
+  }
+  return nofdb_->CheckAsyncWrite(&ticket->direct, ready);
 }
 
 ROCKSDB_NAMESPACE::Status AsyncSingleNoFDB::WaitWrite(WriteTicket* ticket) {
-  return nofdb_->WaitAsyncWrite(ticket);
+  if (ticket == nullptr) {
+    return ROCKSDB_NAMESPACE::Status::InvalidArgument(
+        "invalid async NoFDB write ticket");
+  }
+  if (ticket->mode == BackendMode::kQueued) {
+    return nofdb_->WaitQueuedWrite(&ticket->queued);
+  }
+  return nofdb_->WaitAsyncWrite(&ticket->direct);
 }
 
 void AsyncSingleNoFDB::ReapWrite(WriteTicket* ticket) {
-  nofdb_->ReapAsyncWrite(ticket);
+  if (ticket == nullptr) {
+    return;
+  }
+  if (ticket->mode == BackendMode::kQueued) {
+    nofdb_->ReapQueuedWrite(&ticket->queued);
+    return;
+  }
+  nofdb_->ReapAsyncWrite(&ticket->direct);
 }
 
 uint32_t AsyncSingleNoFDB::PollWrite(uint64_t thread_id, uint32_t budget) {
+  if (backend_mode_ == BackendMode::kQueued) {
+    return nofdb_->PollQueuedWrite(thread_id, budget);
+  }
   return nofdb_->PollAsyncWrite(thread_id, budget);
 }
 
