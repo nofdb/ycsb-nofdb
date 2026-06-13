@@ -219,6 +219,7 @@ int main(const int argc, const char *argv[]) {
   std::cout << "operationcount: " << props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY) << std::endl;
   std::cout << "load_seconds: " << props.GetProperty("load_seconds", "0") << std::endl;
   std::cout << "load_only: " << props.GetProperty("load_only", "false") << std::endl;
+  std::cout << "skip_load: " << props.GetProperty("skip_load", "false") << std::endl;
   std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
   std::cout << "phase_pause_seconds: " << phase_pause_seconds << std::endl;
   std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
@@ -226,17 +227,27 @@ int main(const int argc, const char *argv[]) {
 
   vector<shared_ptr<Histogram>> hists;
   vector<shared_ptr<atomic<int>>> qps_records;
-  // Loads data
+  const bool skip_load = ParseBoolProperty(props, "skip_load", false);
+  if (skip_load && ParseBoolProperty(props, "load_only", false)) {
+    std::cerr << "skip_load=true is incompatible with load_only=true" << std::endl;
+    exit(EXIT_FAILURE);
+  }
 #ifdef QPS_RECORD
   vector<int> qps_results;  // 存储每秒的QPS记录
   atomic<bool> record_stop_flag(false);
+#endif
+  utils::Timer timer;
+  vector<future<size_t>> actual_ops;
+  size_t total_ops;
+  size_t sum = 0;
+  double duration = 0;
+  // Loads data
+  if (!skip_load) {
+#ifdef QPS_RECORD
   thread qps_thread_load(RecordQPS, ref(qps_results), ref(qps_records), ref(record_stop_flag), true);
 #endif
 
-  utils::Timer timer;
   timer.Reset();
-  vector<future<size_t>> actual_ops;
-  size_t total_ops;
 #ifdef TWITTER_TRACE
   total_ops = ((ycsbc::TwitterTraceWorkload*)wl)->GetRecordCount();
 #else
@@ -264,12 +275,12 @@ int main(const int argc, const char *argv[]) {
   }
   assert(actual_ops.size() == (size_t)num_threads);
 
-  size_t sum = 0;
+  sum = 0;
   for (auto &n : actual_ops) {
     assert(n.valid());
     sum += n.get();
   }
-  double duration = timer.GetDurationMs();
+  duration = timer.GetDurationMs();
   // Send Special Command
   db->Special("PAUSE");
 
@@ -346,6 +357,7 @@ int main(const int argc, const char *argv[]) {
   std::cout << "Waiting " << phase_pause_seconds
             << "s before performing transactions......" << std::endl;
   std::this_thread::sleep_for(std::chrono::seconds(phase_pause_seconds));
+  }
   std::cout << "Starting performing transactions......" << std::endl << std::endl;
 
   // Peforms transactions
@@ -601,6 +613,17 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("load_only", argv[argindex]);
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-skip_load") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("skip_load", argv[argindex]);
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-phase_pause_seconds") == 0)
     {
         argindex++;
@@ -733,6 +756,7 @@ void UsageMessage(const char *command) {
   cout << "  -operationcount: specify the operationcount, cover the attribute in workload file" << endl;
   cout << "  -load_seconds: load records for n seconds when n > 0" << endl;
   cout << "  -load_only: true or false; skip transaction run stage when true" << endl;
+  cout << "  -skip_load: true or false; skip the load stage and run transactions against an existing DB" << endl;
   cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
   cout << "  -phase_pause_seconds: wait n seconds between load and run stages (default: 10)" << endl;
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
