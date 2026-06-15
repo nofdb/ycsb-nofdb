@@ -3,22 +3,25 @@
 NoFDB's modified YCSB-C harness.
 
 This repository is managed as the `deps/ycsb-nofdb` submodule of NoFDB.
-The initial import keeps the legacy sources traceable while preparing the
-backend split needed by the refactor.
+The active tree keeps only the harness code used by the current NoFDB
+evaluation and baseline builds. Original import snapshots are tracked by git
+history instead of duplicated source directories.
 
 ## Imported Sources
 
 - Root source tree: `nofdb_legacy/ycsb_brpc`
-- Direct local backends: `nofdb_legacy/ycsb_without_rpc`
+- Direct local RocksDB backends: `nofdb_legacy/ycsb_without_rpc`
 - bRPC baseline backends: `nofdb_legacy/baseline_brpc/ycsb`
 - bRPC baseline helper code: `nofdb_legacy/baseline_brpc/{include,proto,brpc_rocksdb}`
 
 ## Backend Groups
 
 - `db/nofdb_db.*`: NoFDB bRPC client backend.
-- `db/merged_backends/direct/`: RocksDB and single-node NoFDB direct backends.
+- `db/merged_backends/direct/`: direct RocksDB backends retained for baseline
+  harness builds.
+- `db/merged_backends/queued_nofdb/`: queued owner-worker NoFDB backend used by
+  `ycsb_nofdb_async`.
 - `db/merged_backends/brpc_baseline/`: bRPC RocksDB and TLKV cache baseline backends.
-- `legacy_sources/`: unmodified source snapshots for comparison during cleanup.
 
 The root `CMakeLists.txt` consumes the NoFDB superproject through `NOFDB_ROOT`
 and links the exported `nofdb_brpc_client` target. It no longer directly

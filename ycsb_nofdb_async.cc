@@ -19,7 +19,7 @@
 #include "core/properties.h"
 #include "core/timer.h"
 #include "core/utils.h"
-#include "db/merged_backends/direct/async_nofdb_db.h"
+#include "db/merged_backends/queued_nofdb/queued_nofdb_db.h"
 
 namespace {
 
@@ -34,7 +34,7 @@ bool g_quiet = false;
 }
 
 struct AsyncWriteSlot {
-  ycsbc::AsyncSingleNoFDB::WriteTicket ticket;
+  ycsbc::QueuedSingleNoFDB::WriteTicket ticket;
   bool active = false;
   Clock::time_point start;
   std::string key;
@@ -42,7 +42,7 @@ struct AsyncWriteSlot {
 };
 
 struct AsyncReadSlot {
-  ycsbc::AsyncSingleNoFDB::ReadTicket ticket;
+  ycsbc::QueuedSingleNoFDB::ReadTicket ticket;
   bool active = false;
   Clock::time_point start;
   std::string key;
@@ -52,8 +52,7 @@ struct AsyncReadSlot {
 void UsageMessage(const char* command) {
   std::cout << "Usage: " << command << " [options]\n"
             << "Options:\n"
-            << "  -db async_single_nofdb\n"
-            << "  -async_backend direct|queued\n"
+            << "  -db queued_single_nofdb\n"
             << "  -threads n\n"
             << "  -async_iodepth n | -iodepth n\n"
             << "  -P propertyfile\n"
@@ -84,19 +83,6 @@ bool ParseBool(const std::string& value, bool default_value = false) {
   }
   return lowered == "1" || lowered == "true" || lowered == "yes" ||
          lowered == "on";
-}
-
-ycsbc::AsyncSingleNoFDB::BackendMode ParseBackendMode(
-    const std::string& value) {
-  if (value == "direct") {
-    return ycsbc::AsyncSingleNoFDB::BackendMode::kDirect;
-  }
-  if (value == "queued") {
-    return ycsbc::AsyncSingleNoFDB::BackendMode::kQueued;
-  }
-  std::cerr << "Unknown async_backend '" << value
-            << "', expected direct or queued" << std::endl;
-  std::exit(EXIT_FAILURE);
 }
 
 void CpuRelax() {
@@ -133,8 +119,13 @@ std::string ParseCommandLine(int argc, const char* argv[],
     } else if (arg == "-db") {
       props->SetProperty("dbname", RequireValue(argc, argv, &argindex));
     } else if (arg == "-async_backend") {
-      props->SetProperty("async_backend",
-                         RequireValue(argc, argv, &argindex));
+      const std::string value = RequireValue(argc, argv, &argindex);
+      if (value != "queued") {
+        std::cerr << "ycsb_nofdb_async only supports queued owner routing"
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      props->SetProperty("async_backend", "queued");
     } else if (arg == "-P") {
       const char* path = RequireValue(argc, argv, &argindex);
       filename.assign(path);
@@ -214,7 +205,7 @@ void BuildOneValue(ycsbc::CoreWorkload* workload, std::string* key,
   workload->BuildSingleRecord(key, value);
 }
 
-void DrainWriteReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
+void DrainWriteReady(ycsbc::QueuedSingleNoFDB* db, size_t thread_id,
                      std::deque<size_t>* pending,
                      std::vector<AsyncWriteSlot>* slots, Histogram* hist,
                      size_t* completed, bool* saw_progress) {
@@ -251,7 +242,7 @@ void DrainWriteReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
   }
 }
 
-size_t DelegateAsyncLoad(ycsbc::AsyncSingleNoFDB* db,
+size_t DelegateAsyncLoad(ycsbc::QueuedSingleNoFDB* db,
                          ycsbc::CoreWorkload* workload, size_t op_count,
                          Clock::time_point deadline, bool use_deadline,
                          size_t iodepth, std::shared_ptr<Histogram> hist,
@@ -322,7 +313,7 @@ struct AsyncReadResult {
   size_t notfound = 0;
 };
 
-void DrainReadReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
+void DrainReadReady(ycsbc::QueuedSingleNoFDB* db, size_t thread_id,
                     std::deque<size_t>* pending,
                     std::vector<AsyncReadSlot>* slots, Histogram* hist,
                     AsyncReadResult* result, bool* saw_progress) {
@@ -362,7 +353,7 @@ void DrainReadReady(ycsbc::AsyncSingleNoFDB* db, size_t thread_id,
   }
 }
 
-AsyncReadResult DelegateAsyncReadRun(ycsbc::AsyncSingleNoFDB* db,
+AsyncReadResult DelegateAsyncReadRun(ycsbc::QueuedSingleNoFDB* db,
                                      ycsbc::CoreWorkload* workload,
                                      size_t op_count,
                                      Clock::time_point deadline,
@@ -435,12 +426,18 @@ void WriteSummary(std::ostream& out, const utils::Properties& props,
                   const std::string& file_name, int num_threads,
                   size_t completed, double duration_ms, const Histogram& hist,
                   size_t load_seconds, size_t iodepth) {
-  out << "\n" << props.GetProperty("dbname", "async_single_nofdb") << '\t'
+  out << "\n" << props.GetProperty("dbname", "queued_single_nofdb") << '\t'
       << file_name << '\t' << num_threads << '\n';
   out << "# Async iodepth:\t" << iodepth << '\n';
-  out << "# Async backend:\t"
-      << props.GetProperty("async_backend", "direct") << '\n';
-  out << "# Payload storage:\tslot_string_direct_fill\n";
+  out << "# Queued backend:\tforeground_owner_worker\n";
+  out << "# NoFDB routing mode:\t"
+      << props.GetProperty("nofdb_routing_mode", "key_hash_owner_queue")
+      << '\n';
+  out << "# NoFDB route hash:\t"
+      << props.GetProperty("nofdb_route_hash", "fnv1a64") << '\n';
+  out << "# NoFDB owner count:\t"
+      << props.GetProperty("nofdb_owner_count", "0") << '\n';
+  out << "# Payload storage:\tslot_string_fill\n";
   out << "# Load duration (sec): " << duration_ms / 1000.0 << '\n';
   out << "# Loading records:\t" << completed << '\n';
   out << "# Load target duration (sec): " << load_seconds << '\n';
@@ -453,29 +450,35 @@ void WriteReadSummary(std::ostream& out, const utils::Properties& props,
                       const AsyncReadResult& result, double duration_ms,
                       const Histogram& hist, size_t runtime_seconds,
                       size_t iodepth,
-                      const ROCKSDB_NAMESPACE::NoFDBAsyncReadStats& stats) {
-  out << "\n" << props.GetProperty("dbname", "async_single_nofdb") << '\t'
+                      const ROCKSDB_NAMESPACE::NoFDBForegroundReadStats& stats) {
+  out << "\n" << props.GetProperty("dbname", "queued_single_nofdb") << '\t'
       << file_name << '\t' << num_threads << '\n';
-  out << "# Async read iodepth:\t" << iodepth << '\n';
-  out << "# Async backend:\t"
-      << props.GetProperty("async_backend", "direct") << '\n';
+  out << "# Queued read iodepth:\t" << iodepth << '\n';
+  out << "# Queued backend:\tforeground_owner_worker\n";
+  out << "# NoFDB routing mode:\t"
+      << props.GetProperty("nofdb_routing_mode", "key_hash_owner_queue")
+      << '\n';
+  out << "# NoFDB route hash:\t"
+      << props.GetProperty("nofdb_route_hash", "fnv1a64") << '\n';
+  out << "# NoFDB owner count:\t"
+      << props.GetProperty("nofdb_owner_count", "0") << '\n';
   out << "# Run read duration (sec): " << duration_ms / 1000.0 << '\n';
   out << "# Run read operations:\t" << result.completed << '\n';
   out << "# Run read target duration (sec): " << runtime_seconds << '\n';
   out << "# Run read throughput (KOPS): " << result.completed / duration_ms
       << '\n';
   out << "# Run read notfound:\t" << result.notfound << '\n';
-  out << "# Async read submitted:\t" << stats.submitted << '\n';
-  out << "# Async read completed:\t" << stats.completed << '\n';
-  out << "# Async read memtable completed:\t" << stats.memtable_completed
+  out << "# Foreground read submitted:\t" << stats.submitted << '\n';
+  out << "# Foreground read completed:\t" << stats.completed << '\n';
+  out << "# Foreground read memtable completed:\t" << stats.memtable_completed
       << '\n';
-  out << "# Async read cache-value completed:\t"
+  out << "# Foreground read cache-value completed:\t"
       << stats.cache_value_completed << '\n';
-  out << "# Async read lower-value submitted:\t"
-      << stats.lower_value_submitted << '\n';
-  out << "# Async read cold-table submitted:\t"
+  out << "# Foreground read value-IO submitted:\t"
+      << stats.value_io_submitted << '\n';
+  out << "# Foreground read cold-table submitted:\t"
       << stats.cold_table_submitted << '\n';
-  out << "# Async read failed:\t" << stats.failed << '\n';
+  out << "# Foreground read failed:\t" << stats.failed << '\n';
   out << hist.ToString() << '\n';
 }
 
@@ -544,9 +547,9 @@ int main(int argc, const char* argv[]) {
   const std::string file_name = ParseCommandLine(argc, argv, &props);
 
   const std::string dbname =
-      props.GetProperty("dbname", "async_single_nofdb");
-  if (dbname != "async_single_nofdb") {
-    std::cerr << "ycsb_nofdb_async only supports -db async_single_nofdb"
+      props.GetProperty("dbname", "queued_single_nofdb");
+  if (dbname != "queued_single_nofdb") {
+    std::cerr << "ycsb_nofdb_async only supports -db queued_single_nofdb"
               << std::endl;
     return EXIT_FAILURE;
   }
@@ -576,7 +579,7 @@ int main(int argc, const char* argv[]) {
   ycsbc::CoreWorkload workload;
   workload.Init(props);
 
-  const std::string default_db_path = "/tmp/nofdb_async_ycsb";
+  const std::string default_db_path = "/tmp/nofdb_queued_ycsb";
   const std::string db_path =
       props.GetProperty("nofdb_db_path",
                         props.GetProperty("rocksdb_path",
@@ -590,14 +593,11 @@ int main(int argc, const char* argv[]) {
   const uint64_t whoami = std::stoull(props.GetProperty("nofdb_whoami", "0"));
   const bool nofdb_force_fresh =
       ParseBool(props.GetProperty("nofdb_force_fresh", "false"));
-  const std::string async_backend =
-      props.GetProperty("async_backend", "direct");
-  const ycsbc::AsyncSingleNoFDB::BackendMode backend_mode =
-      ParseBackendMode(async_backend);
+  props.SetProperty("async_backend", "queued");
 
   if (!g_quiet) {
     std::cout << "dbname: " << dbname << '\n'
-              << "async_backend: " << async_backend << '\n'
+              << "async_backend: queued\n"
               << "threads: " << num_threads << '\n'
               << "async_iodepth: " << iodepth << '\n'
               << "nofdb_thread_num: " << nofdb_thread_num << '\n'
@@ -606,9 +606,16 @@ int main(int argc, const char* argv[]) {
               << "nofdb_db_path: " << db_path << std::endl;
   }
 
-  ycsbc::AsyncSingleNoFDB db(db_path.c_str(), nofdb_thread_num,
-                             wal_buffer_size, whoami, nofdb_force_fresh,
-                             backend_mode);
+  ycsbc::QueuedSingleNoFDB db(db_path.c_str(), nofdb_thread_num,
+                             wal_buffer_size, whoami, nofdb_force_fresh);
+  props.SetProperty("nofdb_routing_mode", db.RoutingModeName());
+  props.SetProperty("nofdb_route_hash", db.RouteHashName());
+  props.SetProperty("nofdb_owner_count", std::to_string(db.OwnerCount()));
+  if (!g_quiet) {
+    std::cout << "nofdb_routing_mode: " << db.RoutingModeName() << '\n'
+              << "nofdb_route_hash: " << db.RouteHashName() << '\n'
+              << "nofdb_owner_count: " << db.OwnerCount() << std::endl;
+  }
 
   const uint64_t field_length =
       std::stoull(props.GetProperty("fieldlength",
@@ -763,7 +770,7 @@ int main(int argc, const char* argv[]) {
     file_out->close();
   }
 
-#ifdef NOFDB_DIRECT_SINGLE_PROCESS
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
   const auto write_stats = db.GetWriteByteStatsForExport();
   std::cerr << "Client Write Bytes: " << write_stats.client_write_bytes
             << std::endl;

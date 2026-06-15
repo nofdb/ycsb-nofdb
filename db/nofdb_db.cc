@@ -62,8 +62,12 @@ namespace ycsbc
                       const std::vector<std::string> *fields,
                       std::vector<std::vector<KVPair>> &result)
     {
-        db_->Scan(key, len);
-        return DB::kOK;
+        (void)table;
+        (void)key;
+        (void)len;
+        (void)fields;
+        (void)result;
+        return DB::kErrorNoData;
     }
 
     int NoFDB::Update(const std::string &table, const std::string &key,

@@ -112,13 +112,13 @@ endif()
 option(YCSB_NOFDB_BACKEND "Enable NoFDB YCSB backend" ON)
 message(STATUS "*** YCSB_NOFDB_BACKEND: ${YCSB_NOFDB_BACKEND}")
 
-option(YCSB_NOFDB_ASYNC_DIRECT
-    "Build dedicated async direct NoFDB YCSB runner" OFF)
+option(YCSB_NOFDB_ASYNC
+    "Build dedicated async queued NoFDB YCSB runner" OFF)
 option(USE_NOFDB_TAG "Enable direct NoFDB backend sources" ON)
-option(NOFDB_DIRECT_SINGLE_PROCESS
-    "Build NoFDB for single-process direct YCSB diagnostics" OFF)
+option(NOFDB_LOCAL_PROCESS_PROFILE
+    "Build NoFDB local-process performance profile for queued YCSB diagnostics" OFF)
 option(NOFDB_ENABLE_DIAGNOSTICS
-    "Enable NoFDB/YCSB diagnostics in direct runners" OFF)
+    "Enable NoFDB/YCSB diagnostics in local runners" OFF)
 option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
     "Enable source-aware NoFDB io engine traffic counter export" OFF)
 set(NOFDB_SPDK_ROOT "${NOFDB_ROOT}/deps/spdk-nofdb" CACHE PATH
@@ -127,9 +127,9 @@ set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
     "brpc-nofdb source root for NoFDB plugin")
 set(NOFDB_ROCKSDB_BUILD_DIR "${NOFDB_ROOT}/build/deps/rocksdb-nofdb" CACHE PATH
     "Existing rocksdb-nofdb build dir")
-message(STATUS "*** YCSB_NOFDB_ASYNC_DIRECT: ${YCSB_NOFDB_ASYNC_DIRECT}")
+message(STATUS "*** YCSB_NOFDB_ASYNC: ${YCSB_NOFDB_ASYNC}")
 message(STATUS "*** USE_NOFDB_TAG: ${USE_NOFDB_TAG}")
-message(STATUS "*** NOFDB_DIRECT_SINGLE_PROCESS: ${NOFDB_DIRECT_SINGLE_PROCESS}")
+message(STATUS "*** NOFDB_LOCAL_PROCESS_PROFILE: ${NOFDB_LOCAL_PROCESS_PROFILE}")
 message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
 message(STATUS "*** NOFDB_IO_ENGINE_BREAKDOWN_STATS: ${NOFDB_IO_ENGINE_BREAKDOWN_STATS}")
 
@@ -360,27 +360,27 @@ if(YCSB_USE_GLOG)
     target_link_libraries(ycsb PRIVATE ${YCSB_GLOG_LIB})
 endif()
 
-if(YCSB_NOFDB_ASYNC_DIRECT)
+if(YCSB_NOFDB_ASYNC)
     if(NOT USE_NOFDB_TAG)
-        message(FATAL_ERROR "YCSB_NOFDB_ASYNC_DIRECT requires USE_NOFDB_TAG=ON")
+        message(FATAL_ERROR "YCSB_NOFDB_ASYNC requires USE_NOFDB_TAG=ON")
     endif()
 
     find_package(OpenSSL REQUIRED)
-    find_library(YCSB_DIRECT_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_DIRECT_GLOG_LIB "glog library for async direct NoFDB")
-    find_library(YCSB_DIRECT_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_DIRECT_GFLAGS_LIB "gflags library for async direct NoFDB")
-    find_library(YCSB_DIRECT_SNAPPY_LIB NAMES snappy HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_DIRECT_SNAPPY_LIB "snappy library for async direct NoFDB")
-    find_library(YCSB_DIRECT_LZ4_LIB NAMES lz4 HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_DIRECT_LZ4_LIB "lz4 library for async direct NoFDB")
-    find_library(YCSB_DIRECT_ZSTD_LIB NAMES zstd HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_DIRECT_ZSTD_LIB "zstd library for async direct NoFDB")
-    find_path(YCSB_DIRECT_BRPC_INCLUDE_DIR
+    find_library(YCSB_NOFDB_ASYNC_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_ASYNC_GLOG_LIB "glog library for async queued NoFDB")
+    find_library(YCSB_NOFDB_ASYNC_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_ASYNC_GFLAGS_LIB "gflags library for async queued NoFDB")
+    find_library(YCSB_NOFDB_ASYNC_SNAPPY_LIB NAMES snappy HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_ASYNC_SNAPPY_LIB "snappy library for async queued NoFDB")
+    find_library(YCSB_NOFDB_ASYNC_LZ4_LIB NAMES lz4 HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_ASYNC_LZ4_LIB "lz4 library for async queued NoFDB")
+    find_library(YCSB_NOFDB_ASYNC_ZSTD_LIB NAMES zstd HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_ASYNC_ZSTD_LIB "zstd library for async queued NoFDB")
+    find_path(YCSB_NOFDB_ASYNC_BRPC_INCLUDE_DIR
         NAMES butil/containers/flat_map.h
         HINTS "${NOFDB_DEPS_PREFIX}/include" "${NOFDB_BRPC_ROOT}/src")
-    ycsb_require_found(YCSB_DIRECT_BRPC_INCLUDE_DIR
-        "bRPC/butil headers for async direct NoFDB")
+    ycsb_require_found(YCSB_NOFDB_ASYNC_BRPC_INCLUDE_DIR
+        "bRPC/butil headers for async queued NoFDB")
 
     set(NOFDB_ROCKSDB_IMPORTED_LIB "${NOFDB_ROCKSDB_BUILD_DIR}/librocksdb.a")
     if(EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}")
@@ -400,8 +400,8 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
         set(NOFDB_PLUGIN ON CACHE BOOL "allow the NoFDB plugin" FORCE)
         set(NOFDB_ENABLE_DIAGNOSTICS "${NOFDB_ENABLE_DIAGNOSTICS}" CACHE BOOL
             "Enable NoFDB diagnostics" FORCE)
-        set(NOFDB_DIRECT_SINGLE_PROCESS "${NOFDB_DIRECT_SINGLE_PROCESS}" CACHE BOOL
-            "Build NoFDB direct single-process mode" FORCE)
+        set(NOFDB_LOCAL_PROCESS_PROFILE "${NOFDB_LOCAL_PROCESS_PROFILE}" CACHE BOOL
+            "Build NoFDB local-process performance profile" FORCE)
         set(NOFDB_IO_ENGINE_BREAKDOWN_STATS "${NOFDB_IO_ENGINE_BREAKDOWN_STATS}" CACHE BOOL
             "Enable source-aware NoFDB io engine traffic counters" FORCE)
         add_subdirectory("${NOFDB_ROOT}/deps/rocksdb-nofdb"
@@ -411,7 +411,7 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
 
     add_executable(ycsb_nofdb_async
         ycsb_nofdb_async.cc
-        db/merged_backends/direct/async_nofdb_db.cc
+        db/merged_backends/queued_nofdb/queued_nofdb_db.cc
         core/core_workload.cc
         core/histogram.cc
     )
@@ -420,16 +420,16 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
         "${NOFDB_ROOT}/deps/rocksdb-nofdb/include"
         "${NOFDB_ROOT}/deps/rocksdb-nofdb"
         ${SPDK_INCLUDE_DIRS}
-        "${YCSB_DIRECT_BRPC_INCLUDE_DIR}")
+        "${YCSB_NOFDB_ASYNC_BRPC_INCLUDE_DIR}")
     target_compile_definitions(ycsb_nofdb_async PRIVATE
-        YCSB_NOFDB_ASYNC_DIRECT
+        YCSB_NOFDB_ASYNC
         USE_NOFDB_TAG
         NOFDB_PLUGIN_ENABLED)
     if(NOFDB_ENABLE_DIAGNOSTICS)
         target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_ENABLE_DIAGNOSTICS)
     endif()
-    if(NOFDB_DIRECT_SINGLE_PROCESS)
-        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_DIRECT_SINGLE_PROCESS)
+    if(NOFDB_LOCAL_PROCESS_PROFILE)
+        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_LOCAL_PROCESS_PROFILE)
     endif()
     if(NOFDB_IO_ENGINE_BREAKDOWN_STATS)
         target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_IO_ENGINE_BREAKDOWN_STATS)
@@ -438,11 +438,11 @@ if(YCSB_NOFDB_ASYNC_DIRECT)
         TBB::tbb
         ${NOFDB_ROCKSDB_TARGET}
         ${SPDK_LIBRARY_DEPENDENCIES}
-        ${YCSB_DIRECT_GLOG_LIB}
-        ${YCSB_DIRECT_GFLAGS_LIB}
-        ${YCSB_DIRECT_SNAPPY_LIB}
-        ${YCSB_DIRECT_LZ4_LIB}
-        ${YCSB_DIRECT_ZSTD_LIB}
+        ${YCSB_NOFDB_ASYNC_GLOG_LIB}
+        ${YCSB_NOFDB_ASYNC_GFLAGS_LIB}
+        ${YCSB_NOFDB_ASYNC_SNAPPY_LIB}
+        ${YCSB_NOFDB_ASYNC_LZ4_LIB}
+        ${YCSB_NOFDB_ASYNC_ZSTD_LIB}
         OpenSSL::SSL
         OpenSSL::Crypto
         Threads::Threads
