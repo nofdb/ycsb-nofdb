@@ -347,6 +347,7 @@ int main(const int argc, const char *argv[]) {
   }
 
   if (load_only) {
+    db->Special("STOP");
 #ifdef YCSB_USE_GLOG
     google::ShutdownGoogleLogging();
 #endif
