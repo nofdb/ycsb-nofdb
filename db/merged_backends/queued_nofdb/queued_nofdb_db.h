@@ -29,7 +29,8 @@ class QueuedSingleNoFDB {
 
   QueuedSingleNoFDB(const char* db_path, uint64_t thread_num,
                     uint64_t wal_buffer_size = 4096, uint64_t whoami = 0,
-                    bool force_fresh = false);
+                    bool force_fresh = false,
+                    uint64_t memtable_target_size_bytes = 0);
   ~QueuedSingleNoFDB();
 
   QueuedSingleNoFDB(const QueuedSingleNoFDB&) = delete;

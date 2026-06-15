@@ -19,7 +19,8 @@ uint64_t QueuedSingleNoFDB::StableHash(const std::string& key) {
 
 QueuedSingleNoFDB::QueuedSingleNoFDB(const char* db_path, uint64_t thread_num,
                                      uint64_t wal_buffer_size, uint64_t whoami,
-                                     bool force_fresh)
+                                     bool force_fresh,
+                                     uint64_t memtable_target_size_bytes)
     : owner_count_(thread_num) {
   std::filesystem::create_directories(db_path);
 
@@ -33,8 +34,11 @@ QueuedSingleNoFDB::QueuedSingleNoFDB(const char* db_path, uint64_t thread_num,
   db_options.is_degraded_service = false;
   db_options.nofdb_force_fresh = force_fresh;
 
-  ROCKSDB_NAMESPACE::Options options(
-      db_options, ROCKSDB_NAMESPACE::ColumnFamilyOptions());
+  ROCKSDB_NAMESPACE::ColumnFamilyOptions cf_options;
+  if (memtable_target_size_bytes != 0) {
+    cf_options.write_buffer_size = memtable_target_size_bytes;
+  }
+  ROCKSDB_NAMESPACE::Options options(db_options, cf_options);
   ROCKSDB_NAMESPACE::Status status =
       ROCKSDB_NAMESPACE::DB::Open(options, db_path, &db_);
   if (!status.ok()) {

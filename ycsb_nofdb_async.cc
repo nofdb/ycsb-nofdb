@@ -65,6 +65,7 @@ void UsageMessage(const char* command) {
             << "  -runtime_seconds n | -run_seconds n\n"
             << "  -wal_buffer_size n\n"
             << "  -nofdb_thread_num n\n"
+            << "  -nofdb_memtable_target_size_bytes n\n"
             << "  -nofdb_whoami n\n"
             << "  -nofdb_db_path path\n"
             << "  -nofdb_force_fresh true|false\n"
@@ -157,6 +158,9 @@ std::string ParseCommandLine(int argc, const char* argv[],
                          RequireValue(argc, argv, &argindex));
     } else if (arg == "-nofdb_thread_num") {
       props->SetProperty("nofdb_thread_num",
+                         RequireValue(argc, argv, &argindex));
+    } else if (arg == "-nofdb_memtable_target_size_bytes") {
+      props->SetProperty("nofdb_memtable_target_size_bytes",
                          RequireValue(argc, argv, &argindex));
     } else if (arg == "-nofdb_whoami") {
       props->SetProperty("nofdb_whoami", RequireValue(argc, argv, &argindex));
@@ -437,6 +441,8 @@ void WriteSummary(std::ostream& out, const utils::Properties& props,
       << props.GetProperty("nofdb_route_hash", "fnv1a64") << '\n';
   out << "# NoFDB owner count:\t"
       << props.GetProperty("nofdb_owner_count", "0") << '\n';
+  out << "# NoFDB memtable target bytes:\t"
+      << props.GetProperty("nofdb_memtable_target_size_bytes", "0") << '\n';
   out << "# Payload storage:\tslot_string_fill\n";
   out << "# Load duration (sec): " << duration_ms / 1000.0 << '\n';
   out << "# Loading records:\t" << completed << '\n';
@@ -462,6 +468,8 @@ void WriteReadSummary(std::ostream& out, const utils::Properties& props,
       << props.GetProperty("nofdb_route_hash", "fnv1a64") << '\n';
   out << "# NoFDB owner count:\t"
       << props.GetProperty("nofdb_owner_count", "0") << '\n';
+  out << "# NoFDB memtable target bytes:\t"
+      << props.GetProperty("nofdb_memtable_target_size_bytes", "0") << '\n';
   out << "# Run read duration (sec): " << duration_ms / 1000.0 << '\n';
   out << "# Run read operations:\t" << result.completed << '\n';
   out << "# Run read target duration (sec): " << runtime_seconds << '\n';
@@ -590,6 +598,8 @@ int main(int argc, const char* argv[]) {
   const uint64_t nofdb_thread_num =
       std::stoull(props.GetProperty("nofdb_thread_num",
                                     props.GetProperty("threadcount", "1")));
+  const uint64_t nofdb_memtable_target_size_bytes =
+      std::stoull(props.GetProperty("nofdb_memtable_target_size_bytes", "0"));
   const uint64_t whoami = std::stoull(props.GetProperty("nofdb_whoami", "0"));
   const bool nofdb_force_fresh =
       ParseBool(props.GetProperty("nofdb_force_fresh", "false"));
@@ -601,13 +611,16 @@ int main(int argc, const char* argv[]) {
               << "threads: " << num_threads << '\n'
               << "async_iodepth: " << iodepth << '\n'
               << "nofdb_thread_num: " << nofdb_thread_num << '\n'
+              << "nofdb_memtable_target_size_bytes: "
+              << nofdb_memtable_target_size_bytes << '\n'
               << "wal_buffer_size: " << wal_buffer_size << '\n'
               << "nofdb_force_fresh: " << nofdb_force_fresh << '\n'
               << "nofdb_db_path: " << db_path << std::endl;
   }
 
   ycsbc::QueuedSingleNoFDB db(db_path.c_str(), nofdb_thread_num,
-                             wal_buffer_size, whoami, nofdb_force_fresh);
+                             wal_buffer_size, whoami, nofdb_force_fresh,
+                             nofdb_memtable_target_size_bytes);
   props.SetProperty("nofdb_routing_mode", db.RoutingModeName());
   props.SetProperty("nofdb_route_hash", db.RouteHashName());
   props.SetProperty("nofdb_owner_count", std::to_string(db.OwnerCount()));
