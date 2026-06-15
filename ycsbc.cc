@@ -415,8 +415,6 @@ int main(const int argc, const char *argv[]) {
     sum += n.get();
   }
   duration = timer.GetDurationMs();
-  // Send Special Command
-  db->Special("STOP");
 
 #ifdef QPS_RECORD
   record_stop_flag.store(true); // 通知QPS记录线程退出
@@ -468,6 +466,11 @@ int main(const int argc, const char *argv[]) {
     cout << "Write info: " << endl;
     cout << hists_write[0]->ToString() << endl;
   }
+
+  // Send Special Command after exporting YCSB latency statistics. Some storage
+  // backends may need extra teardown handling inside STOP, and the benchmark
+  // result should already be durable before that backend-specific path runs.
+  db->Special("STOP");
 
 #ifdef YCSB_USE_GLOG
   google::ShutdownGoogleLogging();
