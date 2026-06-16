@@ -308,6 +308,9 @@ if(YCSB_BLOBFS_ROCKSDB_BACKEND)
     )
     if(YCSB_BLOBFS_ROCKSDB_NO_RTTI)
         set_source_files_properties(
+            "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
+            "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
+            "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
             "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc"
             PROPERTIES COMPILE_OPTIONS "-fno-rtti")
     endif()
