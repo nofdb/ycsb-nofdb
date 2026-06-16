@@ -271,6 +271,8 @@ if(YCSB_BLOBFS_ROCKSDB_BACKEND)
 
     list(APPEND YCSB_SOURCES
         db/merged_backends/direct/blobfs_rocksdb_db.cc
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
         "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
 endif()

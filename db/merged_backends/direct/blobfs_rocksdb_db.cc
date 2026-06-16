@@ -250,6 +250,8 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
       GetUint64(props, "rocksdb_blobfs_cache_size_mb",
                 std::stoull(kDefaultBlobfsCacheSizeMb));
   config.monitor_bdev_name = props.GetProperty("rocksdb_blobfs_monitor_bdev");
+  config.enable_env_latency_monitor =
+      GetBool(props, "rocksdb_blobfs_env_latency_monitor", true);
   load_monitor_output_ =
       props.GetProperty("rocksdb_blobfs_load_monitor_output");
   run_monitor_output_ = props.GetProperty("rocksdb_blobfs_run_monitor_output");
@@ -277,6 +279,9 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
             << (write_options_.sync ? "true" : "false") << std::endl;
   std::cout << "BlobFS RocksDB use_fsync: "
             << (options.use_fsync ? "true" : "false") << std::endl;
+  std::cout << "BlobFS Env latency monitor: "
+            << (config.enable_env_latency_monitor ? "true" : "false")
+            << std::endl;
 }
 
 int BlobfsRocksDB::Read(const std::string& table, const std::string& key,
