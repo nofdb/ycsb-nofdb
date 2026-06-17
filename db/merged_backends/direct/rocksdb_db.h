@@ -36,10 +36,15 @@ namespace ycsbc
         ~RocksDB() override;
 
     private:
+        void FinalizePrefillIfRequested();
+
         rocksdb::DB *db_ = nullptr;
         rocksdb::ReadOptions read_options_;
         rocksdb::WriteOptions write_options_;
         std::string db_path_;
+        bool prefill_flush_wal_on_close_ = false;
+        bool prefill_flush_on_close_ = false;
+        bool prefill_compact_on_close_ = false;
     };
 
 }

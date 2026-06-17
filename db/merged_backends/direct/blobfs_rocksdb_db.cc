@@ -239,7 +239,14 @@ void FailWithStatus(const std::string& operation,
 namespace ycsbc {
 
 BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
-    : write_options_(BuildWriteOptions(props)), db_path_(ResolveDbPath(props)) {
+    : write_options_(BuildWriteOptions(props)),
+      db_path_(ResolveDbPath(props)),
+      prefill_flush_wal_on_close_(
+          GetBool(props, "rocksdb_prefill_flush_wal_on_close", false)),
+      prefill_flush_on_close_(
+          GetBool(props, "rocksdb_prefill_flush_on_close", false)),
+      prefill_compact_on_close_(
+          GetBool(props, "rocksdb_prefill_compact_on_close", false)) {
   std::filesystem::create_directories(db_path_);
 
   blobfs_rocksdb::BlobfsEnvConfig config;
@@ -282,6 +289,12 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
   std::cout << "BlobFS Env latency monitor: "
             << (config.enable_env_latency_monitor ? "true" : "false")
             << std::endl;
+  std::cout << "BlobFS RocksDB prefill flush WAL on close: "
+            << (prefill_flush_wal_on_close_ ? "true" : "false") << std::endl;
+  std::cout << "BlobFS RocksDB prefill flush on close: "
+            << (prefill_flush_on_close_ ? "true" : "false") << std::endl;
+  std::cout << "BlobFS RocksDB prefill compact on close: "
+            << (prefill_compact_on_close_ ? "true" : "false") << std::endl;
 }
 
 int BlobfsRocksDB::Read(const std::string& table, const std::string& key,
@@ -380,7 +393,44 @@ void BlobfsRocksDB::ResetMonitorOrWarn(const std::string& label) {
   }
 }
 
+void BlobfsRocksDB::FinalizePrefillIfRequested() {
+  if (db_ == nullptr) {
+    return;
+  }
+  if (prefill_flush_wal_on_close_) {
+    rocksdb::Status status = db_->FlushWAL(true);
+    if (!status.ok()) {
+      std::cerr << "WARN: BlobFS RocksDB prefill FlushWAL failed: "
+                << status.ToString() << std::endl;
+    } else {
+      std::cout << "BlobFS RocksDB prefill FlushWAL: OK" << std::endl;
+    }
+  }
+  if (prefill_flush_on_close_) {
+    rocksdb::FlushOptions flush_options;
+    flush_options.wait = true;
+    rocksdb::Status status = db_->Flush(flush_options);
+    if (!status.ok()) {
+      std::cerr << "WARN: BlobFS RocksDB prefill Flush failed: "
+                << status.ToString() << std::endl;
+    } else {
+      std::cout << "BlobFS RocksDB prefill Flush: OK" << std::endl;
+    }
+  }
+  if (prefill_compact_on_close_) {
+    rocksdb::CompactRangeOptions compact_options;
+    rocksdb::Status status = db_->CompactRange(compact_options, nullptr, nullptr);
+    if (!status.ok()) {
+      std::cerr << "WARN: BlobFS RocksDB prefill CompactRange failed: "
+                << status.ToString() << std::endl;
+    } else {
+      std::cout << "BlobFS RocksDB prefill CompactRange: OK" << std::endl;
+    }
+  }
+}
+
 BlobfsRocksDB::~BlobfsRocksDB() {
+  FinalizePrefillIfRequested();
   if (!stopped_) {
     ExportMonitorOrWarn(run_monitor_output_, "destructor");
   }

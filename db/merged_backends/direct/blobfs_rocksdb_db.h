@@ -39,6 +39,7 @@ class BlobfsRocksDB : public DB {
   ~BlobfsRocksDB() override;
 
  private:
+  void FinalizePrefillIfRequested();
   void ExportMonitorOrWarn(const std::string& output_path,
                            const std::string& label);
   void ResetMonitorOrWarn(const std::string& label);
@@ -50,6 +51,9 @@ class BlobfsRocksDB : public DB {
   std::string db_path_;
   std::string load_monitor_output_;
   std::string run_monitor_output_;
+  bool prefill_flush_wal_on_close_ = false;
+  bool prefill_flush_on_close_ = false;
+  bool prefill_compact_on_close_ = false;
   bool reset_monitor_after_load_ = true;
   bool stopped_ = false;
 };

@@ -225,7 +225,14 @@ void FailWithStatus(const std::string &operation, const rocksdb::Status &status)
 namespace ycsbc {
 
 RocksDB::RocksDB(const utils::Properties &props)
-    : write_options_(BuildWriteOptions(props)), db_path_(ResolveDbPath(props)) {
+    : write_options_(BuildWriteOptions(props)),
+      db_path_(ResolveDbPath(props)),
+      prefill_flush_wal_on_close_(
+          GetBool(props, "rocksdb_prefill_flush_wal_on_close", false)),
+      prefill_flush_on_close_(
+          GetBool(props, "rocksdb_prefill_flush_on_close", false)),
+      prefill_compact_on_close_(
+          GetBool(props, "rocksdb_prefill_compact_on_close", false)) {
   std::filesystem::create_directories(db_path_);
   rocksdb::Options options = BuildOptions(props);
   rocksdb::Status status = rocksdb::DB::Open(options, db_path_, &db_);
@@ -233,6 +240,12 @@ RocksDB::RocksDB(const utils::Properties &props)
     FailWithStatus("Open RocksDB at " + db_path_, status);
   }
   std::cout << "RocksDB opened: " << db_path_ << std::endl;
+  std::cout << "RocksDB prefill flush WAL on close: "
+            << (prefill_flush_wal_on_close_ ? "true" : "false") << std::endl;
+  std::cout << "RocksDB prefill flush on close: "
+            << (prefill_flush_on_close_ ? "true" : "false") << std::endl;
+  std::cout << "RocksDB prefill compact on close: "
+            << (prefill_compact_on_close_ ? "true" : "false") << std::endl;
 }
 
 int RocksDB::Read(const std::string &table, const std::string &key,
@@ -298,7 +311,44 @@ int RocksDB::Delete(const std::string &table, const std::string &key) {
   return DB::kErrorNoData;
 }
 
+void RocksDB::FinalizePrefillIfRequested() {
+  if (db_ == nullptr) {
+    return;
+  }
+  if (prefill_flush_wal_on_close_) {
+    rocksdb::Status status = db_->FlushWAL(true);
+    if (!status.ok()) {
+      std::cerr << "WARN: RocksDB prefill FlushWAL failed: "
+                << status.ToString() << std::endl;
+    } else {
+      std::cout << "RocksDB prefill FlushWAL: OK" << std::endl;
+    }
+  }
+  if (prefill_flush_on_close_) {
+    rocksdb::FlushOptions flush_options;
+    flush_options.wait = true;
+    rocksdb::Status status = db_->Flush(flush_options);
+    if (!status.ok()) {
+      std::cerr << "WARN: RocksDB prefill Flush failed: "
+                << status.ToString() << std::endl;
+    } else {
+      std::cout << "RocksDB prefill Flush: OK" << std::endl;
+    }
+  }
+  if (prefill_compact_on_close_) {
+    rocksdb::CompactRangeOptions compact_options;
+    rocksdb::Status status = db_->CompactRange(compact_options, nullptr, nullptr);
+    if (!status.ok()) {
+      std::cerr << "WARN: RocksDB prefill CompactRange failed: "
+                << status.ToString() << std::endl;
+    } else {
+      std::cout << "RocksDB prefill CompactRange: OK" << std::endl;
+    }
+  }
+}
+
 RocksDB::~RocksDB() {
+  FinalizePrefillIfRequested();
   delete db_;
 }
 
