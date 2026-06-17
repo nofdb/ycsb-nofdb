@@ -13,8 +13,10 @@
 #include "db/lock_stl_db.h"
 #include "db/tbb_rand_db.h"
 #include "db/tbb_scan_db.h"
-#ifdef YCSB_NOFDB_BACKEND
+#ifdef YCSB_NOFDB_LEGACY_BACKEND
 #include "db/nofdb_db.h"
+#endif
+#ifdef YCSB_NOFDB_BACKEND
 #include "db/merged_backends/full_nofdb/full_nofdb_db.h"
 #endif
 #ifdef YCSB_BRPC_ROCKSDB_BASELINE
@@ -62,9 +64,11 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
   } else if (props["dbname"] == "rocksdb_blobfs") {
     return nullptr;
 #endif
-#ifdef YCSB_NOFDB_BACKEND
+#ifdef YCSB_NOFDB_LEGACY_BACKEND
   } else if (props["dbname"] == "nofdb") {
     return new NoFDB(props["rdma_device"]);
+#endif
+#ifdef YCSB_NOFDB_BACKEND
   } else if (props["dbname"] == "nofdb_full" ||
              props["dbname"] == "nofdb_full_tcp" ||
              props["dbname"] == "nofdb_full_rdma") {

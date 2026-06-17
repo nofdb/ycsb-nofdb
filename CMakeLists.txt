@@ -111,6 +111,9 @@ endif()
 
 option(YCSB_NOFDB_BACKEND "Enable NoFDB YCSB backend" ON)
 message(STATUS "*** YCSB_NOFDB_BACKEND: ${YCSB_NOFDB_BACKEND}")
+option(YCSB_NOFDB_LEGACY_BACKEND
+    "Enable legacy monitor-backed NoFDB YCSB backend" ON)
+message(STATUS "*** YCSB_NOFDB_LEGACY_BACKEND: ${YCSB_NOFDB_LEGACY_BACKEND}")
 
 option(YCSB_NOFDB_ASYNC
     "Build dedicated async queued NoFDB YCSB runner" OFF)
@@ -135,6 +138,11 @@ message(STATUS "*** NOFDB_IO_ENGINE_BREAKDOWN_STATS: ${NOFDB_IO_ENGINE_BREAKDOWN
 
 if(YCSB_NOFDB_BACKEND)
     add_compile_definitions(YCSB_NOFDB_BACKEND)
+    if(YCSB_NOFDB_LEGACY_BACKEND)
+        add_compile_definitions(YCSB_NOFDB_LEGACY_BACKEND)
+    endif()
+    set(NOFDB_BRPC_BUILD_LEGACY_CLIENT "${YCSB_NOFDB_LEGACY_BACKEND}"
+        CACHE BOOL "Build legacy monitor-backed NoFDBClient wrapper" FORCE)
     set(NOFDB_BRPC_BUILD_SERVERS OFF CACHE BOOL "Build NoFDB brpc server binaries" FORCE)
     if(NOT TARGET nofdb_brpc_client)
         add_subdirectory("${NOFDB_ROOT}/src/rpc/brpc" "${CMAKE_BINARY_DIR}/nofdb_brpc")
@@ -152,8 +160,10 @@ set(YCSB_SOURCES
 
 if(YCSB_NOFDB_BACKEND)
     list(APPEND YCSB_SOURCES
-        db/nofdb_db.cc
         db/merged_backends/full_nofdb/full_nofdb_db.cc)
+    if(YCSB_NOFDB_LEGACY_BACKEND)
+        list(APPEND YCSB_SOURCES db/nofdb_db.cc)
+    endif()
 endif()
 
 if(YCSB_BRPC_ROCKSDB_BASELINE)
