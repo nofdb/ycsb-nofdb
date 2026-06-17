@@ -151,7 +151,9 @@ set(YCSB_SOURCES
 )
 
 if(YCSB_NOFDB_BACKEND)
-    list(APPEND YCSB_SOURCES db/nofdb_db.cc)
+    list(APPEND YCSB_SOURCES
+        db/nofdb_db.cc
+        db/merged_backends/full_nofdb/full_nofdb_db.cc)
 endif()
 
 if(YCSB_BRPC_ROCKSDB_BASELINE)

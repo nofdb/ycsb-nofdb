@@ -15,6 +15,7 @@
 #include "db/tbb_scan_db.h"
 #ifdef YCSB_NOFDB_BACKEND
 #include "db/nofdb_db.h"
+#include "db/merged_backends/full_nofdb/full_nofdb_db.h"
 #endif
 #ifdef YCSB_BRPC_ROCKSDB_BASELINE
 #include "db/merged_backends/brpc_baseline/brpc_rocksdb_db.h"
@@ -64,6 +65,10 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
 #ifdef YCSB_NOFDB_BACKEND
   } else if (props["dbname"] == "nofdb") {
     return new NoFDB(props["rdma_device"]);
+  } else if (props["dbname"] == "nofdb_full" ||
+             props["dbname"] == "nofdb_full_tcp" ||
+             props["dbname"] == "nofdb_full_rdma") {
+    return new FullNoFDB(props);
 #endif
   } else {
     return NULL;
