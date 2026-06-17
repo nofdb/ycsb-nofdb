@@ -198,25 +198,27 @@ nofdb_rpc::NoFDBHighPerformanceClientOptions FullNoFDB::BuildRdmaOptions(
     options.owners.push_back(rdma_endpoint);
   }
 
-  options.rdma.device_name = props.GetProperty("rdma_device");
-  const uint32_t rdma_ib_port = ParseUint32(props, "rdma_ib_port", 1);
-  if (rdma_ib_port == 0 || rdma_ib_port > 255) {
-    throw std::invalid_argument("rdma_ib_port must be in [1, 255]");
+  options.rdma.device_name = props.GetProperty("nofdb_rdma_device");
+  const uint32_t nofdb_rdma_ib_port =
+      ParseUint32(props, "nofdb_rdma_ib_port", 1);
+  if (nofdb_rdma_ib_port == 0 || nofdb_rdma_ib_port > 255) {
+    throw std::invalid_argument("nofdb_rdma_ib_port must be in [1, 255]");
   }
-  options.rdma.ib_port = static_cast<uint8_t>(rdma_ib_port);
-  options.rdma.gid_index = ParseInt(props, "rdma_gid_index", -1);
+  options.rdma.ib_port = static_cast<uint8_t>(nofdb_rdma_ib_port);
+  options.rdma.gid_index = ParseInt(props, "nofdb_rdma_gid_index", -1);
   options.rdma.send_queue_depth =
-      ParseUint32(props, "rdma_send_queue_depth", 1024);
+      ParseUint32(props, "nofdb_rdma_send_queue_depth", 1024);
   options.rdma.recv_queue_depth =
-      ParseUint32(props, "rdma_recv_queue_depth", 1024);
-  options.rdma.cq_depth = ParseUint32(props, "rdma_cq_depth", 2048);
+      ParseUint32(props, "nofdb_rdma_recv_queue_depth", 1024);
+  options.rdma.cq_depth = ParseUint32(props, "nofdb_rdma_cq_depth", 2048);
   options.rdma.send_buffer_count =
-      ParseUint32(props, "rdma_send_buffer_count", 1024);
+      ParseUint32(props, "nofdb_rdma_send_buffer_count", 1024);
   options.rdma.recv_buffer_count =
-      ParseUint32(props, "rdma_recv_buffer_count", 1024);
+      ParseUint32(props, "nofdb_rdma_recv_buffer_count", 1024);
   options.rdma.buffer_size =
-      ParseSizeT(props, "rdma_buffer_size", 64ULL * 1024ULL);
-  options.rdma.poll_cq_batch = ParseUint32(props, "rdma_poll_cq_batch", 32);
+      ParseSizeT(props, "nofdb_rdma_buffer_size", 64ULL * 1024ULL);
+  options.rdma.poll_cq_batch =
+      ParseUint32(props, "nofdb_rdma_poll_cq_batch", 32);
   options.max_response_size =
       ParseSizeT(props, "max_response_size", 64ULL * 1024ULL * 1024ULL);
 
@@ -225,7 +227,7 @@ nofdb_rpc::NoFDBHighPerformanceClientOptions FullNoFDB::BuildRdmaOptions(
       ParseBool(props, "nofdb_full_require_rdma", false);
   if (require_rdma && options.rdma.device_name.empty()) {
     throw std::invalid_argument(
-        "native RDMA full NoFDB backend requires rdma_device");
+        "native RDMA full NoFDB backend requires nofdb_rdma_device");
   }
   return options;
 }
