@@ -18,6 +18,10 @@ namespace ycsbc {
 
 class QueuedSingleNoFDB {
  public:
+  static constexpr uint64_t kDefaultWALBufferSize =
+      ROCKSDB_NAMESPACE::NoFDBConfig::blocks_foreach_wal *
+      ROCKSDB_NAMESPACE::NoFDBConfig::wal_block_size;
+
   struct WriteTicket {
     ROCKSDB_NAMESPACE::NoFDBQueuedForegroundTicket queued;
   };
@@ -28,8 +32,8 @@ class QueuedSingleNoFDB {
   using Ticket = WriteTicket;
 
   QueuedSingleNoFDB(const char* db_path, uint64_t thread_num,
-                    uint64_t wal_buffer_size = 4096, uint64_t whoami = 0,
-                    bool force_fresh = false,
+                    uint64_t wal_buffer_size = kDefaultWALBufferSize,
+                    uint64_t whoami = 0, bool force_fresh = false,
                     uint64_t memtable_target_size_bytes = 0);
   ~QueuedSingleNoFDB();
 

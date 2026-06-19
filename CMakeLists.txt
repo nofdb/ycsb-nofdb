@@ -78,6 +78,9 @@ message(STATUS "*** YCSB_BRPC_ROCKSDB_BASELINE: ${YCSB_BRPC_ROCKSDB_BASELINE}")
 option(YCSB_DIRECT_ROCKSDB_BACKEND
     "Enable local native RocksDB YCSB backend for filesystem baselines" OFF)
 message(STATUS "*** YCSB_DIRECT_ROCKSDB_BACKEND: ${YCSB_DIRECT_ROCKSDB_BACKEND}")
+option(YCSB_DIRECT_ROCKSDB_NO_RTTI
+    "Build direct RocksDB Env monitor sources without RTTI to match the default RocksDB static library" ON)
+message(STATUS "*** YCSB_DIRECT_ROCKSDB_NO_RTTI: ${YCSB_DIRECT_ROCKSDB_NO_RTTI}")
 
 option(YCSB_BLOBFS_ROCKSDB_BACKEND
     "Enable local RocksDB backend backed by SPDK BlobFS Env" OFF)
@@ -224,7 +227,10 @@ if(YCSB_DIRECT_ROCKSDB_BACKEND)
         endif()
     endforeach()
 
-    list(APPEND YCSB_SOURCES db/merged_backends/direct/rocksdb_db.cc)
+    list(APPEND YCSB_SOURCES
+        db/merged_backends/direct/rocksdb_db.cc
+        "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/env_latency_monitor.cc"
+        "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/instrumented_env.cc")
 endif()
 
 if(YCSB_BLOBFS_ROCKSDB_BACKEND)
@@ -304,7 +310,16 @@ endif()
 
 if(YCSB_DIRECT_ROCKSDB_BACKEND)
     target_compile_definitions(ycsb PRIVATE YCSB_DIRECT_ROCKSDB_BACKEND)
-    target_include_directories(ycsb PRIVATE "${YCSB_DIRECT_ROCKSDB_INCLUDE_DIR}")
+    target_include_directories(ycsb
+        PRIVATE
+            "${YCSB_DIRECT_ROCKSDB_INCLUDE_DIR}"
+            "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/include")
+    if(YCSB_DIRECT_ROCKSDB_NO_RTTI)
+        set_source_files_properties(
+            "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/env_latency_monitor.cc"
+            "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/instrumented_env.cc"
+            PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+    endif()
 endif()
 
 if(YCSB_BLOBFS_ROCKSDB_BACKEND)

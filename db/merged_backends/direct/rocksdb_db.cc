@@ -8,6 +8,8 @@
 #include <memory>
 #include <stdexcept>
 
+#include "rocksdb_env_monitor/instrumented_env.h"
+
 namespace {
 
 constexpr const char *kDefaultRocksDbPath = "/mnt/nvme1/rocksdb_data";
@@ -227,14 +229,26 @@ namespace ycsbc {
 RocksDB::RocksDB(const utils::Properties &props)
     : write_options_(BuildWriteOptions(props)),
       db_path_(ResolveDbPath(props)),
+      load_monitor_output_(props.GetProperty("rocksdb_env_load_monitor_output")),
+      run_monitor_output_(props.GetProperty("rocksdb_env_run_monitor_output")),
       prefill_flush_wal_on_close_(
           GetBool(props, "rocksdb_prefill_flush_wal_on_close", false)),
       prefill_flush_on_close_(
           GetBool(props, "rocksdb_prefill_flush_on_close", false)),
       prefill_compact_on_close_(
-          GetBool(props, "rocksdb_prefill_compact_on_close", false)) {
+          GetBool(props, "rocksdb_prefill_compact_on_close", false)),
+      reset_monitor_after_load_(
+          GetBool(props, "rocksdb_env_reset_monitor_after_load", true)) {
   std::filesystem::create_directories(db_path_);
   rocksdb::Options options = BuildOptions(props);
+  if (GetBool(props, "rocksdb_env_latency_monitor", false)) {
+    env_monitor_ = std::make_shared<rocksdb_env_monitor::EnvLatencyMonitor>();
+    instrumented_env_ = rocksdb_env_monitor::NewInstrumentedEnv(
+        rocksdb::Env::Default(), env_monitor_);
+    if (instrumented_env_) {
+      options.env = instrumented_env_.get();
+    }
+  }
   rocksdb::Status status = rocksdb::DB::Open(options, db_path_, &db_);
   if (!status.ok()) {
     FailWithStatus("Open RocksDB at " + db_path_, status);
@@ -246,6 +260,8 @@ RocksDB::RocksDB(const utils::Properties &props)
             << (prefill_flush_on_close_ ? "true" : "false") << std::endl;
   std::cout << "RocksDB prefill compact on close: "
             << (prefill_compact_on_close_ ? "true" : "false") << std::endl;
+  std::cout << "RocksDB Env latency monitor: "
+            << (env_monitor_ ? "true" : "false") << std::endl;
 }
 
 int RocksDB::Read(const std::string &table, const std::string &key,
@@ -311,6 +327,43 @@ int RocksDB::Delete(const std::string &table, const std::string &key) {
   return DB::kErrorNoData;
 }
 
+int RocksDB::Special(const std::string &command) {
+  if (command == "PAUSE") {
+    ExportMonitorOrWarn(load_monitor_output_, "load");
+    if (reset_monitor_after_load_) {
+      ResetMonitorOrWarn("before_run");
+    }
+    return DB::kOK;
+  }
+  if (command == "STOP") {
+    ExportMonitorOrWarn(run_monitor_output_, "run");
+    stopped_ = true;
+    return DB::kOK;
+  }
+  return DB::kOK;
+}
+
+void RocksDB::ExportMonitorOrWarn(const std::string &output_path,
+                                  const std::string &label) {
+  if (!env_monitor_ || output_path.empty()) {
+    return;
+  }
+  std::string error;
+  if (!rocksdb_env_monitor::WriteEnvMonitorJson(env_monitor_->Snapshot(),
+                                                output_path, &error)) {
+    std::cerr << "WARN: RocksDB Env monitor export failed at " << label
+              << ": " << error << std::endl;
+  }
+}
+
+void RocksDB::ResetMonitorOrWarn(const std::string &label) {
+  if (!env_monitor_) {
+    return;
+  }
+  (void)label;
+  env_monitor_->Reset();
+}
+
 void RocksDB::FinalizePrefillIfRequested() {
   if (db_ == nullptr) {
     return;
@@ -349,6 +402,9 @@ void RocksDB::FinalizePrefillIfRequested() {
 
 RocksDB::~RocksDB() {
   FinalizePrefillIfRequested();
+  if (!stopped_) {
+    ExportMonitorOrWarn(run_monitor_output_, "destructor");
+  }
   delete db_;
 }
 

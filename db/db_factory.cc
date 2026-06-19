@@ -71,6 +71,7 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
 #ifdef YCSB_NOFDB_BACKEND
   } else if (props["dbname"] == "nofdb_full" ||
              props["dbname"] == "nofdb_full_tcp" ||
+             props["dbname"] == "nofdb_full_tcp_legacy" ||
              props["dbname"] == "nofdb_full_rdma") {
     return new FullNoFDB(props);
 #endif

@@ -6,6 +6,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include <string>
+#include <iosfwd>
 #pragma once
 class Histogram {
  public:
@@ -17,6 +18,8 @@ class Histogram {
   void Merge(const Histogram& other);
 
   std::string ToString() const;
+  void WriteCsv(std::ostream& out, const std::string& phase,
+                const std::string& operation) const;
 
  private:
   enum { kNumBuckets = 154 };

@@ -4,6 +4,7 @@
 #include "histogram.h"
 #include <cmath>
 #include <cstdio>
+#include <ostream>
 
 const double Histogram::kBucketLimit[kNumBuckets] = {
     1,
@@ -268,3 +269,20 @@ std::string Histogram::ToString() const {
   return r;
 }
 
+void Histogram::WriteCsv(std::ostream& out, const std::string& phase,
+                         const std::string& operation) const {
+  out << "phase,operation,bucket_index,bucket_upper_us,count,total_count,"
+      << "min_us,max_us,avg_us\n";
+  const double avg = Average();
+  for (int b = 0; b < kNumBuckets; b++) {
+    out << phase << ','
+        << operation << ','
+        << b << ','
+        << kBucketLimit[b] << ','
+        << buckets_[b] << ','
+        << num_ << ','
+        << min_ << ','
+        << max_ << ','
+        << avg << '\n';
+  }
+}

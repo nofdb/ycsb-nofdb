@@ -3,9 +3,13 @@
 #include "db/merged_backends/full_nofdb/full_nofdb_db.h"
 
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -20,7 +24,17 @@
 
 namespace ycsbc {
 
+struct FullNoFDBThreadContext {
+  const FullNoFDB* owner = nullptr;
+  std::unique_ptr<NoFDBConnection> legacy_tcp;
+  std::unique_ptr<nofdb_rpc::NoFDBHighPerformanceClient> native_client;
+  bool connect_ok = false;
+  std::string connect_error;
+};
+
 namespace {
+
+thread_local std::unique_ptr<FullNoFDBThreadContext> g_thread_context;
 
 std::string TrimCopy(const std::string& input) {
   size_t begin = 0;
@@ -120,7 +134,9 @@ int StatusToYcsbCode(const ROCKSDB_NAMESPACE::Status& status) {
 FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
   transport_ = ParseTransport(props_);
   ParseEndpoints(props_);
-  rdma_options_ = BuildRdmaOptions(props_);
+  native_options_ = BuildNativeClientOptions(props_);
+  InitLatencyBreakdown(props_);
+  fail_fast_ = ParseBool(props_, "nofdb_full_fail_fast", true);
 }
 
 FullNoFDB::~FullNoFDB() { Close(); }
@@ -132,8 +148,10 @@ FullNoFDB::Transport FullNoFDB::ParseTransport(
     const std::string dbname = props.GetProperty("dbname");
     if (dbname == "nofdb_full_rdma") {
       transport = "rdma";
+    } else if (dbname == "nofdb_full_tcp_legacy") {
+      transport = "tcp_baidu_std";
     } else {
-      transport = "tcp";
+      transport = "tcp_native";
     }
   }
   for (char& ch : transport) {
@@ -142,9 +160,14 @@ FullNoFDB::Transport FullNoFDB::ParseTransport(
   if (transport == "rdma" || transport == "native_rdma") {
     return Transport::kNativeRdma;
   }
-  if (transport == "tcp" || transport == "tcp_baidu_std" ||
+  if (transport == "tcp" || transport == "tcp_native" ||
+      transport == "native_tcp") {
+    return Transport::kNativeTcp;
+  }
+  if (transport == "tcp_baidu_std" ||
+      transport == "tcp_baidu_std_legacy" ||
       transport == "baidu_std") {
-    return Transport::kTcpBaiduStd;
+    return Transport::kTcpBaiduStdLegacy;
   }
   throw std::invalid_argument("unsupported nofdb_full_transport: " +
                               transport);
@@ -188,7 +211,8 @@ void FullNoFDB::ParseEndpoints(const utils::Properties& props) {
   }
 }
 
-nofdb_rpc::NoFDBHighPerformanceClientOptions FullNoFDB::BuildRdmaOptions(
+nofdb_rpc::NoFDBHighPerformanceClientOptions
+FullNoFDB::BuildNativeClientOptions(
     const utils::Properties& props) const {
   nofdb_rpc::NoFDBHighPerformanceClientOptions options;
   for (const ParsedEndpoint& endpoint : endpoints_) {
@@ -197,6 +221,18 @@ nofdb_rpc::NoFDBHighPerformanceClientOptions FullNoFDB::BuildRdmaOptions(
     rdma_endpoint.port = endpoint.port;
     options.owners.push_back(rdma_endpoint);
   }
+
+  options.transport = transport_ == Transport::kNativeRdma
+                          ? nofdb_rpc::NoFDBHighPerformanceClientTransport::
+                                kNativeRdma
+                          : nofdb_rpc::NoFDBHighPerformanceClientTransport::
+                                kNativeTcp;
+  options.tcp.socket_rcvbuf_bytes =
+      ParseInt(props, "nofdb_tcp_rcvbuf_bytes", 0);
+  options.tcp.socket_sndbuf_bytes =
+      ParseInt(props, "nofdb_tcp_sndbuf_bytes", 0);
+  options.tcp.tcp_nodelay = ParseBool(props, "nofdb_tcp_nodelay", true);
+  options.tcp.tcp_quickack = ParseBool(props, "nofdb_tcp_quickack", true);
 
   options.rdma.device_name = props.GetProperty("nofdb_rdma_device");
   const uint32_t nofdb_rdma_ib_port =
@@ -233,63 +269,267 @@ nofdb_rpc::NoFDBHighPerformanceClientOptions FullNoFDB::BuildRdmaOptions(
 }
 
 void FullNoFDB::Init() {
-  std::call_once(connect_once_, &FullNoFDB::ConnectOnce, this);
-  if (!connect_ok_) {
-    std::cerr << "NoFDB full backend failed to connect: " << connect_error_
+  FullNoFDBThreadContext* ctx = GetThreadContext();
+  if (ctx == nullptr || !ctx->connect_ok) {
+    std::cerr << "NoFDB full backend failed to connect: "
+              << (ctx == nullptr ? "missing thread context"
+                                  : ctx->connect_error)
               << std::endl;
     std::exit(EXIT_FAILURE);
   }
 }
 
-void FullNoFDB::ConnectOnce() {
+void FullNoFDB::ConnectThreadContext(FullNoFDBThreadContext* ctx) const {
+  if (ctx == nullptr) {
+    return;
+  }
+  ctx->connect_ok = false;
+  ctx->connect_error.clear();
   try {
-    if (transport_ == Transport::kTcpBaiduStd) {
-      tcp_.reset(new NoFDBConnection(endpoint_strings_));
-      connect_ok_ = true;
+    if (transport_ == Transport::kTcpBaiduStdLegacy) {
+      ctx->legacy_tcp.reset(new NoFDBConnection(endpoint_strings_));
+      ctx->connect_ok = true;
       return;
     }
 
-    rdma_.reset(new nofdb_rpc::NoFDBHighPerformanceClient(rdma_options_));
-    const ROCKSDB_NAMESPACE::Status status = rdma_->Connect();
+    ctx->native_client.reset(
+        new nofdb_rpc::NoFDBHighPerformanceClient(native_options_));
+    const ROCKSDB_NAMESPACE::Status status = ctx->native_client->Connect();
     if (!status.ok()) {
-      connect_error_ = status.ToString();
-      rdma_.reset();
-      connect_ok_ = false;
+      ctx->connect_error = status.ToString();
+      ctx->native_client.reset();
+      ctx->connect_ok = false;
       return;
     }
-    connect_ok_ = true;
+    ctx->connect_ok = true;
   } catch (const std::exception& e) {
-    connect_error_ = e.what();
-    connect_ok_ = false;
+    ctx->connect_error = e.what();
+    ctx->connect_ok = false;
+  }
+}
+
+FullNoFDBThreadContext* FullNoFDB::GetThreadContext() {
+  if (!g_thread_context || g_thread_context->owner != this) {
+    g_thread_context.reset(new FullNoFDBThreadContext);
+    g_thread_context->owner = this;
+    ConnectThreadContext(g_thread_context.get());
+  }
+  return g_thread_context.get();
+}
+
+void FullNoFDB::ResetThreadContext() {
+  if (g_thread_context && g_thread_context->owner == this) {
+    if (g_thread_context->native_client) {
+      g_thread_context->native_client->Close();
+    }
+    g_thread_context.reset();
   }
 }
 
 void FullNoFDB::Close() {
-  if (rdma_) {
-    rdma_->Close();
+  ResetThreadContext();
+  WriteLatencyBreakdownFile();
+}
+
+void FullNoFDB::InitLatencyBreakdown(const utils::Properties& props) {
+  latency_breakdown_enabled_ =
+      ParseBool(props, "nofdb_full_latency_breakdown", false);
+  latency_breakdown_file_ =
+      props.GetProperty("nofdb_full_latency_breakdown_file");
+  latency_sample_start_op_ =
+      static_cast<uint64_t>(ParseSizeT(
+          props, "nofdb_full_latency_sample_start_op", 5001));
+  latency_sample_count_ =
+      static_cast<uint64_t>(ParseSizeT(
+          props, "nofdb_full_latency_sample_count", 2000));
+  latency_sample_rate_ =
+      static_cast<uint64_t>(ParseSizeT(
+          props, "nofdb_full_latency_sample_rate", 1));
+  if (latency_breakdown_file_.empty() || latency_sample_count_ == 0 ||
+      latency_sample_rate_ == 0) {
+    latency_breakdown_enabled_ = false;
   }
 }
 
-int FullNoFDB::TcpPut(const std::string& key, const std::string& value) {
+uint64_t FullNoFDB::NowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
+uint64_t FullNoFDB::StableKeyHash(const std::string& key) {
+  uint64_t hash = 1469598103934665603ull;
+  for (unsigned char ch : key) {
+    hash ^= static_cast<uint64_t>(ch);
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+void FullNoFDB::WriteLatencyBreakdownFile() {
+  if (!latency_breakdown_enabled_) {
+    return;
+  }
+  std::vector<std::string> rows;
+  {
+    std::lock_guard<std::mutex> lock(latency_mu_);
+    if (latency_rows_.empty()) {
+      return;
+    }
+    rows.swap(latency_rows_);
+  }
+  std::ofstream out(latency_breakdown_file_, std::ios::out | std::ios::trunc);
+  if (!out.is_open()) {
+    std::lock_guard<std::mutex> lock(latency_mu_);
+    latency_rows_.insert(latency_rows_.end(), rows.begin(), rows.end());
+    return;
+  }
+  out << "sample_seq\ttrace_id\tcorrelation_id\ttransport\top\tkey_hash"
+      << "\tkey_bytes\tvalue_bytes\tstatus\tclient_send_ns\tserver_receive_ns"
+      << "\tserver_reply_ns\tclient_done_ns\trpc_request_us"
+      << "\trpc_response_us\tclient_total_us\n";
+  for (const std::string& row : rows) {
+    out << row << '\n';
+  }
+  out.flush();
+}
+
+bool FullNoFDB::BeginClientLatencySample(const std::string& key,
+                                         uint64_t* sample_seq,
+                                         uint64_t* key_hash,
+                                         uint64_t* start_ns) {
+  if (!latency_breakdown_enabled_ || sample_seq == nullptr ||
+      key_hash == nullptr || start_ns == nullptr) {
+    return false;
+  }
+  const uint64_t op_seq =
+      latency_op_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (op_seq < latency_sample_start_op_ ||
+      latency_samples_taken_.load(std::memory_order_relaxed) >=
+          latency_sample_count_) {
+    return false;
+  }
+  const uint64_t sample_window_seq = op_seq - latency_sample_start_op_;
+  if ((sample_window_seq % latency_sample_rate_) != 0) {
+    return false;
+  }
+  const uint64_t taken =
+      latency_samples_taken_.fetch_add(1, std::memory_order_relaxed);
+  if (taken >= latency_sample_count_) {
+    return false;
+  }
+  *sample_seq = op_seq;
+  *key_hash = StableKeyHash(key);
+  *start_ns = NowNs();
+  return true;
+}
+
+void FullNoFDB::EndClientLatencySample(const char* op, bool sampled,
+                                       uint64_t sample_seq, uint64_t key_hash,
+                                       size_t key_bytes, size_t value_bytes,
+                                       uint64_t start_ns,
+                                       const NoFDBRpcTiming& timing,
+                                       int status_code) {
+  if (!sampled || !latency_breakdown_enabled_) {
+    return;
+  }
+  const uint64_t client_send_ns =
+      timing.client_send_ns == 0 ? start_ns : timing.client_send_ns;
+  const uint64_t client_done_ns =
+      timing.client_done_ns == 0 ? NowNs() : timing.client_done_ns;
+  const uint64_t rpc_request_us =
+      timing.server_receive_ns > client_send_ns
+          ? (timing.server_receive_ns - client_send_ns) / 1000
+          : 0;
+  const uint64_t rpc_response_us =
+      client_done_ns > timing.server_reply_ns && timing.server_reply_ns != 0
+          ? (client_done_ns - timing.server_reply_ns) / 1000
+          : 0;
+  const uint64_t total_us =
+      client_done_ns > client_send_ns ? (client_done_ns - client_send_ns) / 1000
+                                      : 0;
+  const uint64_t trace_id = timing.trace_id == 0 ? sample_seq : timing.trace_id;
+  std::ostringstream row;
+  row << sample_seq << '\t' << trace_id << '\t' << timing.correlation_id
+      << '\t' << TransportLabel() << '\t'
+      << op << '\t' << key_hash << '\t' << key_bytes << '\t' << value_bytes
+      << '\t' << status_code << '\t' << client_send_ns << '\t'
+      << timing.server_receive_ns << '\t' << timing.server_reply_ns << '\t'
+      << client_done_ns << '\t' << rpc_request_us << '\t'
+      << rpc_response_us << '\t' << total_us;
+  std::lock_guard<std::mutex> lock(latency_mu_);
+  latency_rows_.push_back(row.str());
+}
+
+int FullNoFDB::HandleStatus(const char* op, int code) const {
+  if (code == DB::kOK || code == DB::kErrorNoData || !fail_fast_) {
+    return code;
+  }
+  std::cerr << "NoFDB full backend " << op
+            << " failed, fail-fast enabled, status=" << code << std::endl;
+  std::exit(EXIT_FAILURE);
+}
+
+const char* FullNoFDB::TransportLabel() const {
+  switch (transport_) {
+    case Transport::kNativeTcp:
+      return "tcp_native";
+    case Transport::kTcpBaiduStdLegacy:
+      return "tcp_baidu_std_legacy";
+    case Transport::kNativeRdma:
+      return "rdma";
+  }
+  return "unknown";
+}
+
+int FullNoFDB::LegacyTcpPut(FullNoFDBThreadContext* ctx,
+                            const std::string& key,
+                            const std::string& value, uint64_t trace_id,
+                            NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->legacy_tcp) {
+    return DB::kErrorConflict;
+  }
   DBRequest request;
   DBReply reply;
   request.set_key(key);
   request.set_value(value);
   request.set_type(nofdb::PUT);
-  const size_t owner = tcp_->SelectConnection(key);
-  if (!tcp_->SendRequest(static_cast<int>(owner), request, &reply)) {
+  if (trace_id != 0) {
+    request.set_nofdb_trace_id(trace_id);
+  }
+  if (timing != nullptr) {
+    timing->trace_id = trace_id;
+    timing->correlation_id = trace_id;
+  }
+  const size_t owner = ctx->legacy_tcp->SelectConnection(key);
+  if (!ctx->legacy_tcp->SendRequest(static_cast<int>(owner), request, &reply,
+                                    timing)) {
     return DB::kErrorConflict;
   }
   return reply.ok() ? DB::kOK : DB::kErrorConflict;
 }
 
-int FullNoFDB::TcpGet(const std::string& key, std::string* value) {
+int FullNoFDB::LegacyTcpGet(FullNoFDBThreadContext* ctx,
+                            const std::string& key, std::string* value,
+                            uint64_t trace_id, NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->legacy_tcp) {
+    return DB::kErrorConflict;
+  }
   DBRequest request;
   DBReply reply;
   request.set_key(key);
   request.set_type(nofdb::GET);
-  const size_t owner = tcp_->SelectConnection(key);
-  if (!tcp_->SendRequest(static_cast<int>(owner), request, &reply)) {
+  if (trace_id != 0) {
+    request.set_nofdb_trace_id(trace_id);
+  }
+  if (timing != nullptr) {
+    timing->trace_id = trace_id;
+    timing->correlation_id = trace_id;
+  }
+  const size_t owner = ctx->legacy_tcp->SelectConnection(key);
+  if (!ctx->legacy_tcp->SendRequest(static_cast<int>(owner), request, &reply,
+                                    timing)) {
     return DB::kErrorConflict;
   }
   if (!reply.ok()) {
@@ -301,68 +541,128 @@ int FullNoFDB::TcpGet(const std::string& key, std::string* value) {
   return DB::kOK;
 }
 
-int FullNoFDB::TcpDelete(const std::string& key) {
+int FullNoFDB::LegacyTcpDelete(FullNoFDBThreadContext* ctx,
+                               const std::string& key, uint64_t trace_id,
+                               NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->legacy_tcp) {
+    return DB::kErrorConflict;
+  }
   DBRequest request;
   DBReply reply;
   request.set_key(key);
   request.set_type(nofdb::DELETE);
-  const size_t owner = tcp_->SelectConnection(key);
-  if (!tcp_->SendRequest(static_cast<int>(owner), request, &reply)) {
+  if (trace_id != 0) {
+    request.set_nofdb_trace_id(trace_id);
+  }
+  if (timing != nullptr) {
+    timing->trace_id = trace_id;
+    timing->correlation_id = trace_id;
+  }
+  const size_t owner = ctx->legacy_tcp->SelectConnection(key);
+  if (!ctx->legacy_tcp->SendRequest(static_cast<int>(owner), request, &reply,
+                                    timing)) {
     return DB::kErrorConflict;
   }
   return reply.ok() ? DB::kOK : DB::kErrorConflict;
 }
 
-int FullNoFDB::WaitRdmaTicket(
-    nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket, std::string* value) {
-  if (ticket == nullptr) {
+int FullNoFDB::WaitNativeTicket(
+    FullNoFDBThreadContext* ctx,
+    nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket, std::string* value,
+    NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->native_client || ticket == nullptr) {
     return DB::kErrorConflict;
   }
   while (!ticket->completed()) {
-    rdma_->Poll(0);
+    ctx->native_client->Poll(0);
     CpuRelax();
   }
   const ROCKSDB_NAMESPACE::Status status = ticket->status();
+  if (timing != nullptr) {
+    timing->correlation_id = ticket->correlation_id();
+    if (timing->trace_id == 0) {
+      timing->trace_id = ticket->correlation_id();
+    }
+    timing->server_receive_ns = ticket->server_receive_ns();
+    timing->server_reply_ns = ticket->server_reply_ns();
+    timing->client_done_ns = NowNs();
+  }
   if (status.ok() && value != nullptr) {
     *value = ticket->value();
   }
   int code = StatusToYcsbCode(status);
   while (!ticket->reapable()) {
-    rdma_->Poll(0);
+    ctx->native_client->Poll(0);
     CpuRelax();
   }
-  rdma_->Reap(ticket);
+  ctx->native_client->Reap(ticket);
   return code;
 }
 
-int FullNoFDB::RdmaPut(const std::string& key, const std::string& value) {
+int FullNoFDB::NativePut(FullNoFDBThreadContext* ctx, const std::string& key,
+                         const std::string& value, uint64_t trace_id,
+                         NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->native_client) {
+    return DB::kErrorConflict;
+  }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
-  ROCKSDB_NAMESPACE::Status status = rdma_->SubmitPut(
-      ROCKSDB_NAMESPACE::Slice(key), ROCKSDB_NAMESPACE::Slice(value), &ticket);
+  if (timing != nullptr && timing->client_send_ns == 0) {
+    timing->client_send_ns = NowNs();
+  }
+  if (timing != nullptr) {
+    timing->trace_id = trace_id;
+  }
+  ROCKSDB_NAMESPACE::Status status = ctx->native_client->SubmitPut(
+      ROCKSDB_NAMESPACE::Slice(key), ROCKSDB_NAMESPACE::Slice(value), &ticket,
+      trace_id);
   if (!status.ok()) {
     return StatusToYcsbCode(status);
   }
-  return WaitRdmaTicket(ticket, nullptr);
+  return WaitNativeTicket(ctx, ticket, nullptr, timing);
 }
 
-int FullNoFDB::RdmaGet(const std::string& key, std::string* value) {
+int FullNoFDB::NativeGet(FullNoFDBThreadContext* ctx, const std::string& key,
+                         std::string* value, uint64_t trace_id,
+                         NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->native_client) {
+    return DB::kErrorConflict;
+  }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
+  if (timing != nullptr && timing->client_send_ns == 0) {
+    timing->client_send_ns = NowNs();
+  }
+  if (timing != nullptr) {
+    timing->trace_id = trace_id;
+  }
   ROCKSDB_NAMESPACE::Status status =
-      rdma_->SubmitGet(ROCKSDB_NAMESPACE::Slice(key), &ticket);
+      ctx->native_client->SubmitGet(ROCKSDB_NAMESPACE::Slice(key), &ticket,
+                                    trace_id);
   if (!status.ok()) {
     return StatusToYcsbCode(status);
   }
-  return WaitRdmaTicket(ticket, value);
+  return WaitNativeTicket(ctx, ticket, value, timing);
 }
 
-int FullNoFDB::RdmaDelete(const std::string& key) {
+int FullNoFDB::NativeDelete(FullNoFDBThreadContext* ctx,
+                            const std::string& key, uint64_t trace_id,
+                            NoFDBRpcTiming* timing) {
+  if (ctx == nullptr || !ctx->native_client) {
+    return DB::kErrorConflict;
+  }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
+  if (timing != nullptr && timing->client_send_ns == 0) {
+    timing->client_send_ns = NowNs();
+  }
+  if (timing != nullptr) {
+    timing->trace_id = trace_id;
+  }
   ROCKSDB_NAMESPACE::Status status =
-      rdma_->SubmitDelete(ROCKSDB_NAMESPACE::Slice(key), &ticket);
+      ctx->native_client->SubmitDelete(ROCKSDB_NAMESPACE::Slice(key), &ticket,
+                                       trace_id);
   if (!status.ok()) {
     return StatusToYcsbCode(status);
   }
-  return WaitRdmaTicket(ticket, nullptr);
+  return WaitNativeTicket(ctx, ticket, nullptr, timing);
 }
 
 int FullNoFDB::Read(const std::string& table, const std::string& key,
@@ -371,14 +671,27 @@ int FullNoFDB::Read(const std::string& table, const std::string& key,
   (void)table;
   (void)fields;
   Init();
+  FullNoFDBThreadContext* ctx = GetThreadContext();
   std::string value;
-  const int code = transport_ == Transport::kTcpBaiduStd
-                       ? TcpGet(key, &value)
-                       : RdmaGet(key, &value);
-  if (code == DB::kOK) {
+  uint64_t sample_seq = 0;
+  uint64_t key_hash = 0;
+  uint64_t start_ns = 0;
+  const bool sampled =
+      BeginClientLatencySample(key, &sample_seq, &key_hash, &start_ns);
+  NoFDBRpcTiming timing;
+  timing.client_send_ns = start_ns;
+  timing.trace_id = sampled ? sample_seq : 0;
+  const int code =
+      transport_ == Transport::kTcpBaiduStdLegacy
+          ? LegacyTcpGet(ctx, key, &value, timing.trace_id, &timing)
+          : NativeGet(ctx, key, &value, timing.trace_id, &timing);
+  EndClientLatencySample("get", sampled, sample_seq, key_hash, key.size(),
+                         value.size(), start_ns, timing, code);
+  const int checked_code = HandleStatus("get", code);
+  if (checked_code == DB::kOK) {
     result.emplace_back(key, std::move(value));
   }
-  return code;
+  return checked_code;
 }
 
 int FullNoFDB::Scan(const std::string& table, const std::string& key,
@@ -401,12 +714,25 @@ int FullNoFDB::Insert(const std::string& table, const std::string& key,
                       std::vector<KVPair>& values) {
   (void)table;
   Init();
+  FullNoFDBThreadContext* ctx = GetThreadContext();
   for (const KVPair& pair : values) {
-    const int code = transport_ == Transport::kTcpBaiduStd
-                         ? TcpPut(key, pair.second)
-                         : RdmaPut(key, pair.second);
-    if (code != DB::kOK) {
-      return code;
+    uint64_t sample_seq = 0;
+    uint64_t key_hash = 0;
+    uint64_t start_ns = 0;
+    const bool sampled =
+        BeginClientLatencySample(key, &sample_seq, &key_hash, &start_ns);
+    NoFDBRpcTiming timing;
+    timing.client_send_ns = start_ns;
+    timing.trace_id = sampled ? sample_seq : 0;
+    const int code =
+        transport_ == Transport::kTcpBaiduStdLegacy
+            ? LegacyTcpPut(ctx, key, pair.second, timing.trace_id, &timing)
+            : NativePut(ctx, key, pair.second, timing.trace_id, &timing);
+    EndClientLatencySample("put", sampled, sample_seq, key_hash, key.size(),
+                           pair.second.size(), start_ns, timing, code);
+    const int checked_code = HandleStatus("put", code);
+    if (checked_code != DB::kOK) {
+      return checked_code;
     }
   }
   return DB::kOK;
@@ -415,8 +741,22 @@ int FullNoFDB::Insert(const std::string& table, const std::string& key,
 int FullNoFDB::Delete(const std::string& table, const std::string& key) {
   (void)table;
   Init();
-  return transport_ == Transport::kTcpBaiduStd ? TcpDelete(key)
-                                               : RdmaDelete(key);
+  FullNoFDBThreadContext* ctx = GetThreadContext();
+  uint64_t sample_seq = 0;
+  uint64_t key_hash = 0;
+  uint64_t start_ns = 0;
+  const bool sampled =
+      BeginClientLatencySample(key, &sample_seq, &key_hash, &start_ns);
+  NoFDBRpcTiming timing;
+  timing.client_send_ns = start_ns;
+  timing.trace_id = sampled ? sample_seq : 0;
+  const int code =
+      transport_ == Transport::kTcpBaiduStdLegacy
+          ? LegacyTcpDelete(ctx, key, timing.trace_id, &timing)
+          : NativeDelete(ctx, key, timing.trace_id, &timing);
+  EndClientLatencySample("delete", sampled, sample_seq, key_hash, key.size(),
+                         0, start_ns, timing, code);
+  return HandleStatus("delete", code);
 }
 
 int FullNoFDB::Special(const std::string& command) {

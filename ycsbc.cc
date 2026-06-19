@@ -32,11 +32,27 @@
 using namespace std;
 
 static std::string g_export_file;
+static std::string g_histogram_export_file;
 
 void UsageMessage(const char *command);
 bool StrStartWith(const char *str, const char *pre);
 string ParseCommandLine(int argc, const char *argv[], utils::Properties &props);
 bool ParseBoolProperty(const utils::Properties &props, const std::string &key, bool default_value);
+
+void WriteHistogramCsv(const std::string& phase, const std::string& operation,
+                       const Histogram& hist, bool append) {
+  if (g_histogram_export_file.empty()) {
+    return;
+  }
+  std::ofstream fout(g_histogram_export_file,
+                     append ? (std::ios::out | std::ios::app) : std::ios::out);
+  if (!fout) {
+    std::cerr << "Cannot open histogram export file: "
+              << g_histogram_export_file << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  hist.WriteCsv(fout, phase, operation);
+}
 
 void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_records, 
                 atomic<bool>& record_stop_flag, bool is_loading) {
@@ -294,6 +310,7 @@ int main(const int argc, const char *argv[]) {
   for (int i = 1; i < num_threads; i++) {
     hists[0]->Merge(*hists[i]);
   }
+  WriteHistogramCsv("load", "insert", *hists[0], false);
 #ifdef RPC_REPLICA
   // 获取 Connection 保存的的延迟信息
   size_t total_requests = db->GetTotalRequests();
@@ -432,6 +449,9 @@ int main(const int argc, const char *argv[]) {
   for (int i = 1; i < num_threads; i++) {
     hists_write[0]->Merge(*hists_write[i]);
   }
+  WriteHistogramCsv("run", "all", *hists[0], false);
+  WriteHistogramCsv("run", "read", *hists_read[0], true);
+  WriteHistogramCsv("run", "write", *hists_write[0], true);
   // 如果开启了文件流
   if (g_export_file.size())
   {
@@ -628,6 +648,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("skip_load", argv[argindex]);
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-histogram_export_file") == 0 ||
+             strcmp(argv[argindex], "-histogram_exportfile") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        g_histogram_export_file = argv[argindex];
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-phase_pause_seconds") == 0)
     {
         argindex++;
@@ -766,6 +798,7 @@ void UsageMessage(const char *command) {
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
   cout << "  -use_rdma: true or false for bRPC channel RDMA transport" << endl;
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
+  cout << "  -histogram_export_file: machine-readable latency histogram CSV output file" << endl;
 }
 
 bool ParseBoolProperty(const utils::Properties &props, const std::string &key, bool default_value) {
