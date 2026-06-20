@@ -6,8 +6,27 @@ using namespace std;
 
 namespace ycsbc
 {
-  BrpcRocksDB::BrpcRocksDB(const std::string &server_address_list, const std::string &rdma_device, const std::string &use_rdma)
+  namespace {
+  bool BrpcBool(const utils::Properties &props, const std::string &key,
+                bool default_value) {
+    std::string value = props.GetProperty(key, default_value ? "true" : "false");
+    return value == "1" || value == "true" || value == "TRUE" ||
+           value == "yes" || value == "YES" || value == "on" ||
+           value == "ON";
+  }
+
+  uint64_t BrpcU64(const utils::Properties &props, const std::string &key,
+                   uint64_t default_value) {
+    std::string value = props.GetProperty(key, std::to_string(default_value));
+    return static_cast<uint64_t>(std::stoull(value));
+  }
+  }  // namespace
+
+  BrpcRocksDB::BrpcRocksDB(const utils::Properties &props)
   {
+    std::string server_address_list = props.GetProperty("server");
+    std::string rdma_device = props.GetProperty("rdma_device");
+    std::string use_rdma = props.GetProperty("use_rdma", "true");
     bool use_rdma_bool = false;
     if (use_rdma == "true") {
       use_rdma_bool = true;
@@ -17,7 +36,18 @@ namespace ycsbc
       std::cerr << "BrpcRocksDB Invalid use rdma: " << use_rdma << std::endl;
       exit(0);
     }
-    db_ = new RocksDBClientBrpc(server_address_list, rdma_device, use_rdma_bool);
+    int rf = std::stoi(props.GetProperty("brpc_rocksdb_rf", "1"));
+    bool latency_breakdown =
+        BrpcBool(props, "brpc_rocksdb_latency_breakdown", false);
+    std::string breakdown_dir =
+        props.GetProperty("brpc_rocksdb_breakdown_dir", "");
+    uint64_t sample_start_op =
+        BrpcU64(props, "brpc_rocksdb_sample_start_op", 1);
+    uint64_t sample_limit =
+        BrpcU64(props, "brpc_rocksdb_sample_limit", 0);
+    db_ = new RocksDBClientBrpc(server_address_list, rdma_device, use_rdma_bool,
+                                rf, latency_breakdown, breakdown_dir,
+                                sample_start_op, sample_limit);
   }
 
   int BrpcRocksDB::Read(const std::string &table, const std::string &key,

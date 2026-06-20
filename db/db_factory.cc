@@ -45,10 +45,7 @@ DB* DBFactory::CreateDB(utils::Properties &props) {
 #ifdef YCSB_BRPC_ROCKSDB_BASELINE
   } else if (props["dbname"] == "brpc_rocksdb" ||
              (props["dbname"] == "rocksdb" && !props.GetProperty("server").empty())) {
-    return new BrpcRocksDB(
-        props.GetProperty("server"),
-        props.GetProperty("rdma_device"),
-        props.GetProperty("use_rdma", "true"));
+    return new BrpcRocksDB(props);
 #endif
 #ifdef YCSB_DIRECT_ROCKSDB_BACKEND
   } else if (props["dbname"] == "rocksdb") {

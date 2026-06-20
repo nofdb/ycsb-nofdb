@@ -16,7 +16,7 @@ namespace ycsbc
 class BrpcRocksDB : public DB
 {
 public:
-  BrpcRocksDB(const std::string &server_address_list_str, const std::string &rdma_device, const std::string &use_rdma);
+  explicit BrpcRocksDB(const utils::Properties &props);
 
   int Read(const std::string &table, const std::string &key,
             const std::vector<std::string> *fields, std::vector<KVPair> &result);

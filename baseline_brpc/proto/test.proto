@@ -26,6 +26,27 @@ message PerfRequest {
   optional string edits = 5;
   optional int64 time = 6;
   optional int32 id = 7;
+
+  optional string trace_id = 20;
+  optional int64 op_id = 21;
+  optional bool forwarded = 22 [default = false];
+  optional int32 replica_index = 23 [default = 0];
+  repeated string replica_addresses = 24;
+};
+
+message TraceSpan {
+  optional string source = 1;
+  optional string role = 2;
+  optional string event = 3;
+  optional int64 op_id = 4;
+  optional string trace_id = 5;
+  optional int64 start_ns = 6;
+  optional int64 end_ns = 7;
+  optional int64 duration_ns = 8;
+  optional string clock_domain = 9;
+  optional string node_id = 10;
+  optional string status = 11;
+  optional string extra = 12;
 };
 
 message PerfReply {
@@ -38,6 +59,7 @@ message PerfReply {
   repeated string scanned_values = 7;
 
   optional int64 time = 8;
+  repeated TraceSpan trace_spans = 20;
 };
 
 service PerfTest {

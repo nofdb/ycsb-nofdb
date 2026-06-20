@@ -1,194 +1,303 @@
 #include "rocksdb_client_brpc.h"
 #include "test.pb.h"
 
+#include <cctype>
+#include <cstdlib>
+#include <sstream>
+#include <unistd.h>
+
 using brpc::Channel;
-using test::PerfRequest;
 using test::PerfReply;
+using test::PerfRequest;
+using test::TraceSpan;
 
-/** 
- * RocksDBClientBrpc 成员函数实现 
- */
+namespace {
+uint64_t NowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
-int RocksDBClientBrpc::Get(const std::string &key, std::string &value)
-{
-  this->pause_monitor_ = false;
+bool EnvEnabled(const char *name) {
+  const char *value = std::getenv(name);
+  if (value == nullptr) {
+    return false;
+  }
+  std::string text(value);
+  return text == "1" || text == "true" || text == "TRUE" || text == "yes" ||
+         text == "YES" || text == "on" || text == "ON";
+}
+}  // namespace
 
+RocksDBClientBrpc::RocksDBClientBrpc(
+    const std::string &server_address, const std::string &rdma_device,
+    bool use_rdma, int replication_factor, bool latency_breakdown,
+    const std::string &breakdown_dir, uint64_t sample_start_op,
+    uint64_t sample_limit)
+    : replication_factor_(replication_factor),
+      latency_breakdown_(latency_breakdown ||
+                         EnvEnabled("NOFDB_EVAL_BRPC_ROCKSDB_LATENCY_BREAKDOWN")),
+      sample_start_op_(sample_start_op),
+      sample_limit_(sample_limit) {
+  gflags::SetCommandLineOption("rdma_device", rdma_device.c_str());
+
+  #ifdef DEBUG
+  std::cout << "RocksDB Client running in DEBUG mode......" << std::endl;
+  #endif
+
+  server_addresses_ = ParseServerAddresses(server_address);
+  if (server_addresses_.empty()) {
+    std::cerr << "No bRPC+RocksDB server address configured" << std::endl;
+    exit(-1);
+  }
+  if (replication_factor_ <= 0 ||
+      replication_factor_ > static_cast<int>(server_addresses_.size())) {
+    replication_factor_ = static_cast<int>(server_addresses_.size());
+  }
+
+  brpc::ChannelOptions options;
+  options.use_rdma = use_rdma;
+  options.protocol = "baidu_std";
+  options.connection_type = "single";
+  options.timeout_ms = 2000;
+  options.max_retry = 0;
+
+  for (const std::string &address : server_addresses_) {
+    std::unique_ptr<brpc::Channel> channel(new brpc::Channel());
+    if (channel->Init(address.c_str(), &options) != 0) {
+      std::cerr << "Fail to initialize channel: " << address << std::endl;
+      exit(-1);
+    }
+    channels_.push_back(std::move(channel));
+  }
+
+  if (latency_breakdown_) {
+    std::string dir = breakdown_dir;
+    const char *env_dir = std::getenv("NOFDB_BRPC_ROCKSDB_BREAKDOWN_DIR");
+    if (dir.empty() && env_dir != nullptr) {
+      dir = env_dir;
+    }
+    if (!dir.empty()) {
+      std::ostringstream path;
+      path << dir << "/brpc_rocksdb_client_" << getpid() << ".tsv";
+      breakdown_file_.open(path.str(), std::ios::out | std::ios::app);
+      if (breakdown_file_.tellp() == 0) {
+        breakdown_file_ << "source\trole\tevent\top_id\ttrace_id\tstart_ns\t"
+                        << "end_ns\tduration_ns\tclock_domain\tnode_id\t"
+                        << "status\textra\n";
+      }
+    }
+  }
+
+  cpu_monitor_ = std::thread(&RocksDBClientBrpc::MonitorCPUUsage, this,
+                             std::ref(cpu_utilizations_));
+}
+
+brpc::Channel *RocksDBClientBrpc::PrimaryChannel() {
+  return channels_.front().get();
+}
+
+std::vector<std::string> RocksDBClientBrpc::ParseServerAddresses(
+    const std::string &server_address) {
+  std::vector<std::string> result;
+  std::stringstream ss(server_address);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    item.erase(std::remove_if(item.begin(), item.end(), ::isspace), item.end());
+    if (!item.empty()) {
+      result.push_back(item);
+    }
+  }
+  return result;
+}
+
+uint64_t RocksDBClientBrpc::NextOpId() {
+  return next_op_id_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+bool RocksDBClientBrpc::ShouldTrace(uint64_t op_id) const {
+  if (!latency_breakdown_ || !breakdown_file_.is_open()) {
+    return false;
+  }
+  if (op_id < sample_start_op_) {
+    return false;
+  }
+  return sample_limit_ == 0 || op_id < sample_start_op_ + sample_limit_;
+}
+
+std::string RocksDBClientBrpc::MakeTraceId(uint64_t op_id) const {
+  std::ostringstream out;
+  out << "brpc-rocksdb-" << op_id;
+  return out.str();
+}
+
+TraceSpan RocksDBClientBrpc::MakeSpan(
+    const std::string &source, const std::string &role,
+    const std::string &event, uint64_t op_id, const std::string &trace_id,
+    uint64_t start_ns, uint64_t end_ns, const std::string &status,
+    const std::string &extra) const {
+  TraceSpan span;
+  span.set_source(source);
+  span.set_role(role);
+  span.set_event(event);
+  span.set_op_id(static_cast<int64_t>(op_id));
+  span.set_trace_id(trace_id);
+  span.set_start_ns(static_cast<int64_t>(start_ns));
+  span.set_end_ns(static_cast<int64_t>(end_ns));
+  span.set_duration_ns(static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
+  span.set_clock_domain("client_steady");
+  span.set_node_id(node_id_);
+  span.set_status(status);
+  span.set_extra(extra);
+  return span;
+}
+
+void RocksDBClientBrpc::AttachReplicaAddresses(PerfRequest *request) const {
+  for (int index = 0; index < replication_factor_ &&
+                      index < static_cast<int>(server_addresses_.size());
+       ++index) {
+    request->add_replica_addresses(server_addresses_[index]);
+  }
+}
+
+void RocksDBClientBrpc::WriteBreakdownRows(const std::vector<TraceSpan> &spans) {
+  if (!latency_breakdown_ || !breakdown_file_.is_open()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(breakdown_mutex_);
+  for (const TraceSpan &span : spans) {
+    WriteBreakdownRowLocked(span);
+  }
+  breakdown_file_.flush();
+}
+
+void RocksDBClientBrpc::WriteBreakdownRowLocked(const TraceSpan &span) {
+  breakdown_file_ << span.source() << '\t' << span.role() << '\t'
+                  << span.event() << '\t' << span.op_id() << '\t'
+                  << span.trace_id() << '\t' << span.start_ns() << '\t'
+                  << span.end_ns() << '\t' << span.duration_ns() << '\t'
+                  << span.clock_domain() << '\t' << span.node_id() << '\t'
+                  << span.status() << '\t' << span.extra() << '\n';
+}
+
+int RocksDBClientBrpc::RunUnary(const std::string &operation, PerfRequest *request,
+                                PerfReply *reply) {
+  pause_monitor_ = false;
+
+  uint64_t op_id = NextOpId();
+  bool trace = ShouldTrace(op_id);
+  std::string trace_id = trace ? MakeTraceId(op_id) : "";
+  std::vector<TraceSpan> spans;
+  if (trace) {
+    request->set_op_id(static_cast<int64_t>(op_id));
+    request->set_trace_id(trace_id);
+    AttachReplicaAddresses(request);
+  }
+
+  brpc::Controller cntl;
+  test::PerfTest_Stub stub(PrimaryChannel());
+  uint64_t start_ns = NowNs();
+  if (trace) {
+    spans.push_back(MakeSpan("ycsb_client", "client", "client_send", op_id,
+                             trace_id, start_ns, start_ns, "OK", operation));
+  }
+  stub.Test(&cntl, request, reply, NULL);
+  uint64_t end_ns = NowNs();
+
+  if (trace) {
+    const std::string status = (!cntl.Failed() && reply->ok()) ? "OK" : "ERROR";
+    spans.push_back(MakeSpan("ycsb_client", "client", "client_return", op_id,
+                             trace_id, end_ns, end_ns, status, operation));
+    spans.push_back(MakeSpan("ycsb_client", "client", "client_operation", op_id,
+                             trace_id, start_ns, end_ns, status, operation));
+    for (const TraceSpan &span : reply->trace_spans()) {
+      spans.push_back(span);
+    }
+    WriteBreakdownRows(spans);
+  }
+
+  if (cntl.Failed()) {
+    std::cerr << "brpc failed, operation=" << operation
+              << " error=" << cntl.ErrorText() << std::endl;
+    return 1;
+  }
+  return reply->ok() ? 0 : 1;
+}
+
+int RocksDBClientBrpc::Get(const std::string &key, std::string &value) {
   PerfRequest request;
   PerfReply reply;
   request.set_key(key);
   request.set_type(test::GET);
-
-  brpc::Controller cntl;
-  test::PerfTest_Stub stub(this->channel_);
-  stub.Test(&cntl, &request, &reply, NULL);
-
-  if (cntl.Failed()) {
-    std::cerr << "brpc failed" << std::endl;
-    return 1;
-  } else {
+  int rc = RunUnary("GET", &request, &reply);
+  if (rc == 0) {
     value = reply.value();
   }
-
-  // DEBUG: print Get
-  #ifdef DEBUG
-  std::cout << "===== CLIENT Get =====" << std::endl
-              << "request: " << std::endl
-              << "    key     = " << request.key() << std::endl
-              << "    type    = " << request.type() << std::endl
-              << "reply: " << std::endl
-              << "    value   = " << reply.value() << std::endl;
-  #endif
-
-  return reply.ok() ? 0 : 1;
+  return rc;
 }
 
-int RocksDBClientBrpc::Scan(const std::string &key, const int record_cnt)
-{
-  this->pause_monitor_ = false;
-
+int RocksDBClientBrpc::Scan(const std::string &key, const int record_cnt) {
   PerfRequest request;
   PerfReply reply;
-
   request.set_key(key);
   request.set_type(test::SCAN);
   request.set_record_cnt(record_cnt);
-
-  brpc::Controller cntl;
-  test::PerfTest_Stub stub(this->channel_);
-  stub.Test(&cntl, &request, &reply, NULL);
-
-  if (cntl.Failed()) {
-    std::cerr << "brpc failed" << std::endl;
-    return 1;
-  } else {
-    // do nothing
-  }
-
-  // DEBUG: print Scan
-  #ifdef DEBUG
-  std::cout << "===== CLIENT Scan =====" << std::endl
-              << "request: " << std::endl
-              << "    key     = " << request.key() << std::endl
-              << "    type    = " << request.type() << std::endl
-              << "    cnt     = " << request.record_cnt() << std::endl
-              << "reply: " << std::endl
-              << "    ok      = " << reply.ok() << std::endl
-              << "    scanned = " << reply.scanned_values_size() << std::endl;
-  #endif
-
-  return reply.ok() ? 0 : 1;
+  return RunUnary("SCAN", &request, &reply);
 }
 
-int RocksDBClientBrpc::Put(const std::string &key, const std::string &value)
-{
-  this->pause_monitor_ = false;
-
+int RocksDBClientBrpc::Put(const std::string &key, const std::string &value) {
   PerfRequest request;
   PerfReply reply;
-
   request.set_key(key);
   request.set_value(value);
   request.set_type(test::PUT);
-
-  brpc::Controller cntl;
-  test::PerfTest_Stub stub(this->channel_);
-  stub.Test(&cntl, &request, &reply, NULL);
-
-  if (cntl.Failed()) {
-    std::cerr << "brpc failed" << std::endl;
-    return 1;
-  } else {
-    // do nothing
-  }
-
-  // DEBUG: print Put
-  #ifdef DEBUG
-  std::cout << "===== CLIENT Put =====" << std::endl
-              << "request: " << std::endl
-              << "    key     = " << request.key() << std::endl
-              << "    value   = " << request.value() << std::endl
-              << "    type    = " << request.type() << std::endl
-              << "reply: " << std::endl
-              << "    ok      = " << reply.ok() << std::endl;
-  #endif
-
-  return reply.ok() ? 0 : 1;
+  return RunUnary("PUT", &request, &reply);
 }
 
-int RocksDBClientBrpc::Delete(const std::string &key)
-{
-  this->pause_monitor_ = false;
-
+int RocksDBClientBrpc::Delete(const std::string &key) {
   PerfRequest request;
   PerfReply reply;
-
   request.set_key(key);
   request.set_type(test::DELETE);
-
-  brpc::Controller cntl;
-  test::PerfTest_Stub stub(this->channel_);
-  stub.Test(&cntl, &request, &reply, NULL);
-
-  if (cntl.Failed()) {
-    std::cerr << "brpc failed" << std::endl;
-    return 1;
-  } else {
-    // do nothing
-  }
-
-  // DEBUG: print Delete
-  #ifdef DEBUG
-  std::cout << "===== CLIENT Delete =====" << std::endl
-              << "request: " << std::endl
-              << "    key     = " << request.key() << std::endl
-              << "    type    = " << request.type() << std::endl
-              << "reply: " << std::endl
-              << "    ok      = " << reply.ok() << std::endl;
-  #endif
-
-  return reply.ok() ? 0 : 1;
+  return RunUnary("DELETE", &request, &reply);
 }
 
-// Function of sending special commands to server
-int RocksDBClientBrpc::Special(const std::string &command)
-{
-  this->pause_monitor_ = false;
-  
+int RocksDBClientBrpc::Special(const std::string &command) {
+  pause_monitor_ = false;
+
   PerfRequest request;
   PerfReply reply;
 
-  if (command == "PAUSE")
+  if (command == "PAUSE") {
     request.set_type(test::PAUSE);
-  else if (command == "STOP")
+  } else if (command == "STOP") {
     request.set_type(test::STOP);
-  
-  brpc::Controller cntl;
-  test::PerfTest_Stub stub(this->channel_);
-  stub.Test(&cntl, &request, &reply, NULL);
-
-  if (cntl.Failed()) {
-    std::cerr << "brpc failed, type: Special " << command << std::endl;
-    return 1;
-  } else {
-    // do nothing
   }
 
-  if (command == "PAUSE")
-    this->pause_monitor_.store(true);
-  else if (command == "STOP")
-    this->stop_monitor_.store(true);
+  bool ok = true;
+  for (const std::unique_ptr<brpc::Channel> &channel : channels_) {
+    brpc::Controller cntl;
+    test::PerfTest_Stub stub(channel.get());
+    stub.Test(&cntl, &request, &reply, NULL);
+    if (cntl.Failed() || !reply.ok()) {
+      std::cerr << "brpc failed, type: Special " << command << std::endl;
+      ok = false;
+    }
+  }
 
-  return reply.ok() ? 0 : 1;
+  if (command == "PAUSE") {
+    pause_monitor_.store(true);
+  } else if (command == "STOP") {
+    stop_monitor_.store(true);
+  }
+
+  return ok ? 0 : 1;
 }
 
-void RocksDBClientBrpc::MonitorCPUUsage(std::vector<double> &cpu_utilizations)
-{
-  while (!this->stop_monitor_) 
-  {
-    // not processing requests or in pause stage,
-    // no need to calculate cpu utilization
-    if (this->pause_monitor_)
-    {
+void RocksDBClientBrpc::MonitorCPUUsage(std::vector<double> &cpu_utilizations) {
+  while (!stop_monitor_) {
+    if (pause_monitor_) {
       PrintCpuUtilization(cpu_utilizations);
       std::this_thread::sleep_for(std::chrono::seconds(5));
       continue;
@@ -202,23 +311,21 @@ void RocksDBClientBrpc::MonitorCPUUsage(std::vector<double> &cpu_utilizations)
   PrintCpuUtilization(cpu_utilizations);
 }
 
-void RocksDBClientBrpc::PrintCpuUtilization(std::vector<double> &cpu_utilizations)
-{
-  if (!cpu_utilizations.size())
+void RocksDBClientBrpc::PrintCpuUtilization(std::vector<double> &cpu_utilizations) {
+  if (!cpu_utilizations.size()) {
     return;
+  }
 
-  // print avg cpu utilization
   double avg_cpu_utilization = 0.0;
   if (cpu_utilizations.size() > 2) {
-    avg_cpu_utilization = std::accumulate(
-                              cpu_utilizations.begin() + 1,
-                              cpu_utilizations.end() - 1, 0.0)
-                              / (cpu_utilizations.size() - 2);
+    avg_cpu_utilization =
+        std::accumulate(cpu_utilizations.begin() + 1,
+                        cpu_utilizations.end() - 1, 0.0) /
+        (cpu_utilizations.size() - 2);
   } else {
-    avg_cpu_utilization = std::accumulate(
-                              cpu_utilizations.begin(),
-                              cpu_utilizations.end(), 0.0)
-                              / cpu_utilizations.size();
+    avg_cpu_utilization =
+        std::accumulate(cpu_utilizations.begin(), cpu_utilizations.end(), 0.0) /
+        cpu_utilizations.size();
   }
   printf("\nAvg CPU utilization (percent): %.2lf\n", avg_cpu_utilization);
   printf("\n");

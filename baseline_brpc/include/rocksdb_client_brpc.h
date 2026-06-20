@@ -14,35 +14,28 @@
 #include <chrono>
 #include <atomic>
 #include <algorithm>
+#include <cstdint>
+#include <fstream>
 #include <iomanip>
+#include <memory>
+#include <mutex>
 #include <numeric>
+#include <string>
 
 using test::PerfRequest;
 using test::PerfReply;
+using test::TraceSpan;
 
 class RocksDBClientBrpc
 {
 public:
-  RocksDBClientBrpc(const std::string &server_address, const std::string &rdma_device, bool use_rdma)
-  {
-    gflags::SetCommandLineOption("rdma_device", rdma_device.c_str());
-
-    #ifdef DEBUG
-    std::cout << "RocksDB Client running in DEBUG mode......" << std::endl;
-    #endif
-    brpc::ChannelOptions options;
-    options.use_rdma = use_rdma;
-    options.protocol = "baidu_std";
-    options.connection_type = "single";
-    options.timeout_ms = 2000;
-    options.max_retry = 0;
-    channel_ = new brpc::Channel();
-    if (channel_->Init(server_address.c_str(), &options) != 0) {
-      std::cerr << "Fail to initialize channel" << std::endl;
-      exit(-1);
-    }
-    this->cpu_monitor_ = std::thread(&RocksDBClientBrpc::MonitorCPUUsage, this, std::ref(this->cpu_utilizations_));
-  }
+  RocksDBClientBrpc(const std::string &server_address,
+                    const std::string &rdma_device, bool use_rdma,
+                    int replication_factor = 1,
+                    bool latency_breakdown = false,
+                    const std::string &breakdown_dir = "",
+                    uint64_t sample_start_op = 1,
+                    uint64_t sample_limit = 0);
 
   ~RocksDBClientBrpc()
   {
@@ -50,7 +43,9 @@ public:
     if (this->cpu_monitor_.joinable()) {
       this->cpu_monitor_.join();
     }
-    delete channel_;
+    if (breakdown_file_.is_open()) {
+      breakdown_file_.close();
+    }
   }
     
   int Get(const std::string &key, std::string &value);
@@ -62,6 +57,20 @@ public:
   int Special(const std::string &command);
 
 private:
+  int RunUnary(const std::string &operation, PerfRequest *request, PerfReply *reply);
+  brpc::Channel* PrimaryChannel();
+  std::vector<std::string> ParseServerAddresses(const std::string &server_address);
+  bool ShouldTrace(uint64_t op_id) const;
+  uint64_t NextOpId();
+  std::string MakeTraceId(uint64_t op_id) const;
+  TraceSpan MakeSpan(const std::string &source, const std::string &role,
+                     const std::string &event, uint64_t op_id,
+                     const std::string &trace_id, uint64_t start_ns,
+                     uint64_t end_ns, const std::string &status,
+                     const std::string &extra = "") const;
+  void AttachReplicaAddresses(PerfRequest *request) const;
+  void WriteBreakdownRows(const std::vector<TraceSpan> &spans);
+  void WriteBreakdownRowLocked(const TraceSpan &span);
   void MonitorCPUUsage(std::vector<double> &cpu_utilizations);
   void PrintCpuUtilization(std::vector<double> &cpu_utilizations);
 
@@ -69,7 +78,16 @@ private:
   uint64_t last_total_time_ = 0;
   uint64_t last_process_time_ = 0;
 
-  brpc::Channel* channel_;
+  std::vector<std::string> server_addresses_;
+  std::vector<std::unique_ptr<brpc::Channel>> channels_;
+  int replication_factor_;
+  bool latency_breakdown_;
+  uint64_t sample_start_op_;
+  uint64_t sample_limit_;
+  std::atomic<uint64_t> next_op_id_{0};
+  std::mutex breakdown_mutex_;
+  std::ofstream breakdown_file_;
+  std::string node_id_{"client"};
 
   std::atomic<bool> stop_monitor_{false};
   std::atomic<bool> pause_monitor_{false};

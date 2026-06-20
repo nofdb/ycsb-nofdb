@@ -5,8 +5,12 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <future>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <mutex>
+#include <utility>
 
 #include <rocksdb/db.h>
 #include <rocksdb/slice.h>
@@ -19,14 +23,26 @@ DEFINE_string(server_address, "", "Server listen address, may be IPV4/IPV6/UDS."
 DEFINE_bool(is_single, false, "");
 DEFINE_string(db_path, "", "db path of rocksdb");
 DEFINE_bool(use_rdma, true, "Use RDMA or not");
+DEFINE_bool(wal_enabled, true, "Keep RocksDB WAL enabled for write requests");
+DEFINE_bool(sync_before_reply, false, "Sync RocksDB WAL before replying to writes");
+DEFINE_bool(latency_breakdown, false, "Emit carried latency-breakdown spans");
+DEFINE_string(node_id, "server", "Stable node id for latency-breakdown spans");
 
 using test::PerfRequest;
 using test::PerfReply;
+using test::TraceSpan;
 
 static std::atomic<bool> g_shutdown_server_flag{false};
 static bool g_enable_stats;
 
 static uint64_t g_kv_size;
+
+uint64_t NowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
 int parse_point(const std::string &addr, butil::EndPoint &point){
   if (butil::str2endpoint(addr.c_str(), &point) < 0) {
@@ -331,8 +347,72 @@ private:
     }
   }
 
-  // do kv-requests
-  void HandleRequest(const PerfRequest* request, PerfReply* reply)
+  bool TraceEnabled(const PerfRequest* request) const
+  {
+    return FLAGS_latency_breakdown && request->has_trace_id() && request->has_op_id();
+  }
+
+  void AddSpan(PerfReply* reply, const std::string &role,
+               const std::string &event, const PerfRequest* request,
+               uint64_t start_ns, uint64_t end_ns,
+               const std::string &status, const std::string &extra = "")
+  {
+    if (!TraceEnabled(request)) {
+      return;
+    }
+    TraceSpan* span = reply->add_trace_spans();
+    span->set_source("brpc_rocksdb");
+    span->set_role(role);
+    span->set_event(event);
+    span->set_op_id(request->op_id());
+    span->set_trace_id(request->trace_id());
+    span->set_start_ns(static_cast<int64_t>(start_ns));
+    span->set_end_ns(static_cast<int64_t>(end_ns));
+    span->set_duration_ns(static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
+    span->set_clock_domain("server_steady");
+    span->set_node_id(FLAGS_node_id);
+    span->set_status(status);
+    span->set_extra(extra);
+  }
+
+  void CopySpans(const PerfReply &from, PerfReply* to)
+  {
+    for (const TraceSpan &span : from.trace_spans()) {
+      *to->add_trace_spans() = span;
+    }
+  }
+
+  brpc::Channel* ReplicaChannel(const std::string &address)
+  {
+    std::lock_guard<std::mutex> lock(replica_channels_mutex_);
+    auto found = replica_channels_.find(address);
+    if (found != replica_channels_.end()) {
+      return found->second.get();
+    }
+    brpc::ChannelOptions options;
+    options.use_rdma = FLAGS_use_rdma;
+    options.protocol = "baidu_std";
+    options.connection_type = "single";
+    options.timeout_ms = 2000;
+    options.max_retry = 0;
+    std::unique_ptr<brpc::Channel> channel(new brpc::Channel());
+    if (channel->Init(address.c_str(), &options) != 0) {
+      std::cerr << "Fail to initialize replica channel: " << address << std::endl;
+      return nullptr;
+    }
+    brpc::Channel* raw = channel.get();
+    replica_channels_[address] = std::move(channel);
+    return raw;
+  }
+
+  bool IsWriteRequest(const PerfRequest* request) const
+  {
+    return request->type() == test::PUT || request->type() == test::UPDATE ||
+           request->type() == test::DELETE;
+  }
+
+  bool ApplyLocalRequest(const PerfRequest* request, PerfReply* reply,
+                         const std::string &role)
   {
     rocksdb::Status s;
     int iterations = 0;
@@ -340,7 +420,8 @@ private:
     std::string value;
     rocksdb::Iterator* iter;
     rocksdb::WriteOptions wop;
-    // wop.sync = true;
+    wop.disableWAL = !FLAGS_wal_enabled;
+    wop.sync = FLAGS_sync_before_reply;
 
     switch (request->type())
     {
@@ -363,7 +444,7 @@ private:
                   << "    id      = " << reply->id() << std::endl;
         #endif
 
-        break;
+        return s.ok();
       case test::PUT:
         s = db_->Put(wop, request->key(), request->value());
         if (!s.ok())
@@ -382,7 +463,15 @@ private:
                   << "    id      = " << reply->id() << std::endl;
         #endif
         
-        break;
+        return s.ok();
+      case test::UPDATE:
+        s = db_->Put(wop, request->key(), request->value());
+        if (!s.ok())
+        {
+          std::cerr << "Update error " << s.ToString() << std::endl;
+        }
+        reply->set_ok(s.ok());
+        return s.ok();
       case test::DELETE:
         s = db_->Delete(wop, request->key());
         if (!(s.ok() || s.IsNotFound()))
@@ -401,7 +490,7 @@ private:
                   << "    id      = " << reply->id() << std::endl;
         #endif
 
-        break;
+        return s.ok() || s.IsNotFound();
       case test::SCAN:
         record_cnt = request->record_cnt();
         iter = db_->NewIterator(rocksdb::ReadOptions());
@@ -424,13 +513,107 @@ private:
                     << "    scanned = " << reply->scanned_values_size() << std::endl;
         #endif
       
-        break;
+        delete iter;
+        return true;
       default: 
         std::cerr << "Unsupported Operation" << std::endl;
-        break;
+        reply->set_ok(false);
+        return false;
+    }
+  }
+
+  std::pair<bool, PerfReply> ForwardReplica(const PerfRequest &request,
+                                            const std::string &address,
+                                            int replica_index)
+  {
+    PerfReply replica_reply;
+    brpc::Channel* channel = ReplicaChannel(address);
+    if (channel == nullptr) {
+      return std::make_pair(false, replica_reply);
+    }
+    PerfRequest forwarded(request);
+    forwarded.set_forwarded(true);
+    forwarded.set_replica_index(replica_index);
+    forwarded.clear_replica_addresses();
+    brpc::Controller cntl;
+    test::PerfTest_Stub stub(channel);
+    const std::string role =
+        replica_index == 1 ? "secondary_1" : "secondary_2";
+    uint64_t send_ns = NowNs();
+    AddSpan(&replica_reply, role, "primary_secondary_send", &request,
+            send_ns, send_ns, "OK", address);
+    stub.Test(&cntl, &forwarded, &replica_reply, NULL);
+    uint64_t reply_ns = NowNs();
+    AddSpan(&replica_reply, role, "primary_secondary_reply", &request,
+            reply_ns, reply_ns, cntl.Failed() ? "ERROR" : "OK", address);
+    if (cntl.Failed()) {
+      std::cerr << "Forward replica failed: " << address
+                << " error=" << cntl.ErrorText() << std::endl;
+      return std::make_pair(false, replica_reply);
+    }
+    return std::make_pair(replica_reply.ok(), replica_reply);
+  }
+
+  void HandlePrimaryWrite(const PerfRequest* request, PerfReply* reply)
+  {
+    uint64_t fanout_ns = NowNs();
+    AddSpan(reply, "primary", "primary_fanout_start", request, fanout_ns,
+            fanout_ns, "OK");
+
+    std::vector<std::future<std::pair<bool, PerfReply>>> futures;
+    for (int i = 0; i < request->replica_addresses_size(); ++i) {
+      const std::string address = request->replica_addresses(i);
+      if (address == server_address_) {
+        continue;
+      }
+      futures.emplace_back(std::async(std::launch::async, [this, request, address, i]() {
+        return ForwardReplica(*request, address, i);
+      }));
     }
 
-    return ;
+    uint64_t local_start = NowNs();
+    bool local_ok = ApplyLocalRequest(request, reply, "primary");
+    uint64_t local_end = NowNs();
+    AddSpan(reply, "primary", "primary_kv_path", request, local_start,
+            local_end, local_ok ? "OK" : "ERROR");
+
+    bool remote_ok = true;
+    for (auto &future : futures) {
+      auto result = future.get();
+      remote_ok = result.first && remote_ok;
+      CopySpans(result.second, reply);
+    }
+    reply->set_ok(local_ok && remote_ok);
+  }
+
+  // do kv-requests
+  void HandleRequest(const PerfRequest* request, PerfReply* reply)
+  {
+    const bool forwarded = request->forwarded();
+    const std::string role =
+        forwarded ? (request->replica_index() == 1 ? "secondary_1" : "secondary_2")
+                  : "primary";
+
+    uint64_t receive_ns = NowNs();
+    AddSpan(reply, role,
+            forwarded ? "secondary_request_received" : "primary_request_received",
+            request, receive_ns, receive_ns, "OK");
+
+    if (!forwarded && IsWriteRequest(request) && request->replica_addresses_size() > 1) {
+      HandlePrimaryWrite(request, reply);
+    } else {
+      uint64_t local_start = NowNs();
+      bool ok = ApplyLocalRequest(request, reply, role);
+      uint64_t local_end = NowNs();
+      AddSpan(reply, role, forwarded ? "secondary_kv_path" : "primary_kv_path",
+              request, local_start, local_end, ok ? "OK" : "ERROR");
+      reply->set_ok(ok);
+    }
+
+    uint64_t response_ns = NowNs();
+    AddSpan(reply, role,
+            forwarded ? "secondary_response_ready" : "primary_response_ready",
+            request, response_ns, response_ns, reply->ok() ? "OK" : "ERROR");
   }
 
   // rocksdb related
@@ -439,6 +622,8 @@ private:
 
   std::string server_address_;
   std::mutex stats_mutex_;
+  std::mutex replica_channels_mutex_;
+  std::map<std::string, std::unique_ptr<brpc::Channel>> replica_channels_;
 
   std::thread cpu_monitor_;
   uint64_t last_total_time_ = 0;
@@ -493,17 +678,6 @@ void RunServer(const std::string &server_addr, const std::string &db_path, bool 
 
 int main(int argc, char* argv[]) 
 {
-  if (argc != 6)
-  {
-    std::cerr << "argc: " << argc << std::endl;
-    std::cerr << "Usage: " << argv[0] 
-              << " --server_address=10.10.1.4:8001 "
-              << " --is_single=false "
-              << " --db_path=/mnt/nofdb "
-              << " --use_rdma=true "
-              << " --rdma_device=mlx5_1 \n";
-    return 0;
-  }
   google::ParseCommandLineFlags(&argc, &argv, true);
   
   std::string server_address = FLAGS_server_address;
@@ -512,6 +686,10 @@ int main(int argc, char* argv[])
   bool use_rdma = FLAGS_use_rdma;
   
   std::cout << "Enable statistics: " << g_enable_stats << std::endl;
+  std::cout << "WAL enabled: " << FLAGS_wal_enabled << std::endl;
+  std::cout << "Sync before reply: " << FLAGS_sync_before_reply << std::endl;
+  std::cout << "Latency breakdown: " << FLAGS_latency_breakdown << std::endl;
+  std::cout << "Node id: " << FLAGS_node_id << std::endl;
   RunServer(server_address, db_path, use_rdma);
   return 0;
 }
