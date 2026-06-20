@@ -45,9 +45,17 @@ namespace ycsbc
         BrpcU64(props, "brpc_rocksdb_sample_start_op", 1);
     uint64_t sample_limit =
         BrpcU64(props, "brpc_rocksdb_sample_limit", 0);
+    int rdma_pool_initial_mb =
+        std::stoi(props.GetProperty("brpc_rocksdb_rdma_pool_initial_mb", "1024"));
+    int rdma_pool_increase_mb =
+        std::stoi(props.GetProperty("brpc_rocksdb_rdma_pool_increase_mb", "1024"));
+    int rdma_pool_max_regions =
+        std::stoi(props.GetProperty("brpc_rocksdb_rdma_pool_max_regions", "4"));
     db_ = new RocksDBClientBrpc(server_address_list, rdma_device, use_rdma_bool,
                                 rf, latency_breakdown, breakdown_dir,
-                                sample_start_op, sample_limit);
+                                sample_start_op, sample_limit,
+                                rdma_pool_initial_mb, rdma_pool_increase_mb,
+                                rdma_pool_max_regions);
   }
 
   int BrpcRocksDB::Read(const std::string &table, const std::string &key,

@@ -35,7 +35,10 @@ public:
                     bool latency_breakdown = false,
                     const std::string &breakdown_dir = "",
                     uint64_t sample_start_op = 1,
-                    uint64_t sample_limit = 0);
+                    uint64_t sample_limit = 0,
+                    int rdma_pool_initial_mb = 1024,
+                    int rdma_pool_increase_mb = 1024,
+                    int rdma_pool_max_regions = 4);
 
   ~RocksDBClientBrpc()
   {

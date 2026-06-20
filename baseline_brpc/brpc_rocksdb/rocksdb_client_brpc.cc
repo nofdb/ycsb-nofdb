@@ -34,13 +34,25 @@ RocksDBClientBrpc::RocksDBClientBrpc(
     const std::string &server_address, const std::string &rdma_device,
     bool use_rdma, int replication_factor, bool latency_breakdown,
     const std::string &breakdown_dir, uint64_t sample_start_op,
-    uint64_t sample_limit)
+    uint64_t sample_limit, int rdma_pool_initial_mb,
+    int rdma_pool_increase_mb, int rdma_pool_max_regions)
     : replication_factor_(replication_factor),
       latency_breakdown_(latency_breakdown ||
                          EnvEnabled("NOFDB_EVAL_BRPC_ROCKSDB_LATENCY_BREAKDOWN")),
       sample_start_op_(sample_start_op),
       sample_limit_(sample_limit) {
   gflags::SetCommandLineOption("rdma_device", rdma_device.c_str());
+  if (use_rdma) {
+    const std::string initial_mb = std::to_string(rdma_pool_initial_mb);
+    const std::string increase_mb = std::to_string(rdma_pool_increase_mb);
+    const std::string max_regions = std::to_string(rdma_pool_max_regions);
+    gflags::SetCommandLineOption("rdma_memory_pool_initial_size_mb",
+                                 initial_mb.c_str());
+    gflags::SetCommandLineOption("rdma_memory_pool_increase_size_mb",
+                                 increase_mb.c_str());
+    gflags::SetCommandLineOption("rdma_memory_pool_max_regions",
+                                 max_regions.c_str());
+  }
 
   #ifdef DEBUG
   std::cout << "RocksDB Client running in DEBUG mode......" << std::endl;
