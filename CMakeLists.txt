@@ -127,6 +127,8 @@ option(NOFDB_ENABLE_DIAGNOSTICS
     "Enable NoFDB/YCSB diagnostics in local runners" OFF)
 option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
     "Enable source-aware NoFDB io engine traffic counter export" OFF)
+option(NOFDB_WAL_BUFFERED_NVMEOF_MODE
+    "Build NoFDB/YCSB objects with WAL buffered NVMe-oF mode enabled" OFF)
 set(NOFDB_SPDK_ROOT "${NOFDB_ROOT}/deps/spdk-nofdb" CACHE PATH
     "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
@@ -138,6 +140,7 @@ message(STATUS "*** USE_NOFDB_TAG: ${USE_NOFDB_TAG}")
 message(STATUS "*** NOFDB_LOCAL_PROCESS_PROFILE: ${NOFDB_LOCAL_PROCESS_PROFILE}")
 message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
 message(STATUS "*** NOFDB_IO_ENGINE_BREAKDOWN_STATS: ${NOFDB_IO_ENGINE_BREAKDOWN_STATS}")
+message(STATUS "*** NOFDB_WAL_BUFFERED_NVMEOF_MODE: ${NOFDB_WAL_BUFFERED_NVMEOF_MODE}")
 
 if(YCSB_NOFDB_BACKEND)
     add_compile_definitions(YCSB_NOFDB_BACKEND)
@@ -436,6 +439,8 @@ if(YCSB_NOFDB_ASYNC)
             "Build NoFDB local-process performance profile" FORCE)
         set(NOFDB_IO_ENGINE_BREAKDOWN_STATS "${NOFDB_IO_ENGINE_BREAKDOWN_STATS}" CACHE BOOL
             "Enable source-aware NoFDB io engine traffic counters" FORCE)
+        set(NOFDB_WAL_BUFFERED_NVMEOF_MODE "${NOFDB_WAL_BUFFERED_NVMEOF_MODE}" CACHE BOOL
+            "Enable NoFDB WAL buffered NVMe-oF mode" FORCE)
         add_subdirectory("${NOFDB_ROOT}/deps/rocksdb-nofdb"
             "${CMAKE_BINARY_DIR}/rocksdb-nofdb")
         set(NOFDB_ROCKSDB_TARGET rocksdb)
@@ -465,6 +470,9 @@ if(YCSB_NOFDB_ASYNC)
     endif()
     if(NOFDB_IO_ENGINE_BREAKDOWN_STATS)
         target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_IO_ENGINE_BREAKDOWN_STATS)
+    endif()
+    if(NOFDB_WAL_BUFFERED_NVMEOF_MODE)
+        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_WAL_BUFFERED_NVMEOF_MODE)
     endif()
     target_link_libraries(ycsb_nofdb_async PRIVATE
         TBB::tbb
