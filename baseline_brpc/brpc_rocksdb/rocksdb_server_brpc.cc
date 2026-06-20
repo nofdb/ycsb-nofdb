@@ -1,4 +1,5 @@
 #include <gflags/gflags.h>
+#include <brpc/channel.h>
 #include <brpc/server.h>
 #include <brpc/rdma/rdma_helper.h>
 
