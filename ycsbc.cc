@@ -236,6 +236,7 @@ int main(const int argc, const char *argv[]) {
   std::cout << "load_seconds: " << props.GetProperty("load_seconds", "0") << std::endl;
   std::cout << "load_only: " << props.GetProperty("load_only", "false") << std::endl;
   std::cout << "skip_load: " << props.GetProperty("skip_load", "false") << std::endl;
+  std::cout << "send_stop_on_exit: " << props.GetProperty("send_stop_on_exit", "true") << std::endl;
   std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
   std::cout << "phase_pause_seconds: " << phase_pause_seconds << std::endl;
   std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
@@ -244,6 +245,7 @@ int main(const int argc, const char *argv[]) {
   vector<shared_ptr<Histogram>> hists;
   vector<shared_ptr<atomic<int>>> qps_records;
   const bool skip_load = ParseBoolProperty(props, "skip_load", false);
+  const bool send_stop_on_exit = ParseBoolProperty(props, "send_stop_on_exit", true);
   if (skip_load && ParseBoolProperty(props, "load_only", false)) {
     std::cerr << "skip_load=true is incompatible with load_only=true" << std::endl;
     exit(EXIT_FAILURE);
@@ -364,7 +366,9 @@ int main(const int argc, const char *argv[]) {
   }
 
   if (load_only) {
-    db->Special("STOP");
+    if (send_stop_on_exit) {
+      db->Special("STOP");
+    }
 #ifdef YCSB_USE_GLOG
     google::ShutdownGoogleLogging();
 #endif
@@ -490,7 +494,9 @@ int main(const int argc, const char *argv[]) {
   // Send Special Command after exporting YCSB latency statistics. Some storage
   // backends may need extra teardown handling inside STOP, and the benchmark
   // result should already be durable before that backend-specific path runs.
-  db->Special("STOP");
+  if (send_stop_on_exit) {
+    db->Special("STOP");
+  }
 
 #ifdef YCSB_USE_GLOG
   google::ShutdownGoogleLogging();
@@ -648,6 +654,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("skip_load", argv[argindex]);
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-send_stop_on_exit") == 0 ||
+             strcmp(argv[argindex], "-stop_on_exit") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("send_stop_on_exit", argv[argindex]);
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-histogram_export_file") == 0 ||
              strcmp(argv[argindex], "-histogram_exportfile") == 0)
     {
@@ -793,6 +811,7 @@ void UsageMessage(const char *command) {
   cout << "  -load_seconds: load records for n seconds when n > 0" << endl;
   cout << "  -load_only: true or false; skip transaction run stage when true" << endl;
   cout << "  -skip_load: true or false; skip the load stage and run transactions against an existing DB" << endl;
+  cout << "  -send_stop_on_exit: true or false; send backend STOP before exiting (default: true)" << endl;
   cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
   cout << "  -phase_pause_seconds: wait n seconds between load and run stages (default: 10)" << endl;
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
