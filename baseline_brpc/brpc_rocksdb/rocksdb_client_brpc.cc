@@ -36,8 +36,9 @@ RocksDBClientBrpc::RocksDBClientBrpc(
     const std::string &breakdown_dir, uint64_t sample_start_op,
     uint64_t sample_limit, int rdma_pool_initial_mb,
     int rdma_pool_increase_mb, int rdma_pool_max_regions,
-    int rdma_prepared_qp_cnt)
+    int rdma_prepared_qp_cnt, const std::string &replication_mode)
     : replication_factor_(replication_factor),
+      attach_replica_addresses_(replication_mode == "rpc_replicated"),
       latency_breakdown_(latency_breakdown ||
                          EnvEnabled("NOFDB_EVAL_BRPC_ROCKSDB_LATENCY_BREAKDOWN")),
       sample_start_op_(sample_start_op),
@@ -70,6 +71,13 @@ RocksDBClientBrpc::RocksDBClientBrpc(
   if (replication_factor_ <= 0 ||
       replication_factor_ > static_cast<int>(server_addresses_.size())) {
     replication_factor_ = static_cast<int>(server_addresses_.size());
+  }
+  if (replication_mode != "rpc_replicated" &&
+      replication_mode != "storage_replicated" &&
+      replication_mode != "single") {
+    std::cerr << "Invalid bRPC RocksDB replication mode: "
+              << replication_mode << std::endl;
+    exit(-1);
   }
 
   brpc::ChannelOptions options;
@@ -205,10 +213,12 @@ int RocksDBClientBrpc::RunUnary(const std::string &operation, PerfRequest *reque
   bool trace = ShouldTrace(op_id);
   std::string trace_id = trace ? MakeTraceId(op_id) : "";
   std::vector<TraceSpan> spans;
+  if (attach_replica_addresses_) {
+    AttachReplicaAddresses(request);
+  }
   if (trace) {
     request->set_op_id(static_cast<int64_t>(op_id));
     request->set_trace_id(trace_id);
-    AttachReplicaAddresses(request);
   }
 
   brpc::Controller cntl;

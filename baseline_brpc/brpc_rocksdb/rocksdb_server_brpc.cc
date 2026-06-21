@@ -6,6 +6,7 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <cstdlib>
 #include <future>
 #include <map>
 #include <memory>
@@ -28,6 +29,10 @@ DEFINE_bool(wal_enabled, true, "Keep RocksDB WAL enabled for write requests");
 DEFINE_bool(sync_before_reply, false, "Sync RocksDB WAL before replying to writes");
 DEFINE_bool(latency_breakdown, false, "Emit carried latency-breakdown spans");
 DEFINE_string(node_id, "server", "Stable node id for latency-breakdown spans");
+DEFINE_string(server_mode, "rpc_replicated",
+              "Server replication mode: single, rpc_replicated, or storage_replicated");
+DEFINE_string(storage_backend, "plain",
+              "RocksDB backend: plain, ext4, or blobfs_rep_bdev");
 
 using test::PerfRequest;
 using test::PerfReply;
@@ -125,6 +130,12 @@ public:
     // * set direct io and direct reads, same as rubbledb
     options.use_direct_io_for_flush_and_compaction = true;
     options.use_direct_reads = true;
+    if (FLAGS_storage_backend != "plain" && FLAGS_storage_backend != "ext4") {
+      std::cerr << "Unsupported storage_backend=" << FLAGS_storage_backend
+                << " in rocksdb_server_brpc. BlobFS/rep-bdev requires a "
+                << "dedicated backend build." << std::endl;
+      std::abort();
+    }
     // open rocksdb
     rocksdb::Status s = rocksdb::DB::Open(options, db_path_, &db_);
     assert(s.ok());
@@ -600,7 +611,8 @@ private:
             forwarded ? "secondary_request_received" : "primary_request_received",
             request, receive_ns, receive_ns, "OK");
 
-    if (!forwarded && IsWriteRequest(request) && request->replica_addresses_size() > 1) {
+    if (!forwarded && FLAGS_server_mode == "rpc_replicated" &&
+        IsWriteRequest(request) && request->replica_addresses_size() > 1) {
       HandlePrimaryWrite(request, reply);
     } else {
       uint64_t local_start = NowNs();
@@ -691,6 +703,14 @@ int main(int argc, char* argv[])
   std::cout << "Sync before reply: " << FLAGS_sync_before_reply << std::endl;
   std::cout << "Latency breakdown: " << FLAGS_latency_breakdown << std::endl;
   std::cout << "Node id: " << FLAGS_node_id << std::endl;
+  if (FLAGS_server_mode != "single" &&
+      FLAGS_server_mode != "rpc_replicated" &&
+      FLAGS_server_mode != "storage_replicated") {
+    std::cerr << "Invalid server_mode: " << FLAGS_server_mode << std::endl;
+    return 2;
+  }
+  std::cout << "Server mode: " << FLAGS_server_mode << std::endl;
+  std::cout << "Storage backend: " << FLAGS_storage_backend << std::endl;
   RunServer(server_address, db_path, use_rdma);
   return 0;
 }

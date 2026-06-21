@@ -39,7 +39,8 @@ public:
                     int rdma_pool_initial_mb = 1024,
                     int rdma_pool_increase_mb = 1024,
                     int rdma_pool_max_regions = 4,
-                    int rdma_prepared_qp_cnt = 1024);
+                    int rdma_prepared_qp_cnt = 1024,
+                    const std::string &replication_mode = "rpc_replicated");
 
   ~RocksDBClientBrpc()
   {
@@ -85,6 +86,7 @@ private:
   std::vector<std::string> server_addresses_;
   std::vector<std::unique_ptr<brpc::Channel>> channels_;
   int replication_factor_;
+  bool attach_replica_addresses_;
   bool latency_breakdown_;
   uint64_t sample_start_op_;
   uint64_t sample_limit_;
