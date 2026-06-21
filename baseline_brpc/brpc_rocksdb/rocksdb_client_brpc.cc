@@ -293,16 +293,19 @@ int RocksDBClientBrpc::Special(const std::string &command) {
   pause_monitor_ = false;
 
   PerfRequest request;
-  PerfReply reply;
 
   if (command == "PAUSE") {
     request.set_type(test::PAUSE);
   } else if (command == "STOP") {
     request.set_type(test::STOP);
+  } else {
+    std::cerr << "Unsupported special command: " << command << std::endl;
+    return 1;
   }
 
   bool ok = true;
   for (const std::unique_ptr<brpc::Channel> &channel : channels_) {
+    PerfReply reply;
     brpc::Controller cntl;
     test::PerfTest_Stub stub(channel.get());
     stub.Test(&cntl, &request, &reply, NULL);
@@ -312,9 +315,9 @@ int RocksDBClientBrpc::Special(const std::string &command) {
     }
   }
 
-  if (command == "PAUSE") {
+  if (ok && command == "PAUSE") {
     pause_monitor_.store(true);
-  } else if (command == "STOP") {
+  } else if (ok && command == "STOP") {
     stop_monitor_.store(true);
   }
 

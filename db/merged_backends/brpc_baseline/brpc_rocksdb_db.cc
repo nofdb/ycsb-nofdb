@@ -1,4 +1,5 @@
 #include "brpc_rocksdb_db.h"
+#include <cstdlib>
 #include <vector>
 #include <sstream>
 
@@ -34,7 +35,7 @@ namespace ycsbc
       use_rdma_bool = false;
     } else {
       std::cerr << "BrpcRocksDB Invalid use rdma: " << use_rdma << std::endl;
-      exit(0);
+      exit(EXIT_FAILURE);
     }
     int rf = std::stoi(props.GetProperty("brpc_rocksdb_rf", "1"));
     bool latency_breakdown =
@@ -71,7 +72,7 @@ namespace ycsbc
     if (db_->Get(key, value))
     {
       cerr << "Read error" << endl;
-      exit(0);
+      return DB::kErrorConflict;
     }
     result.emplace_back(key, value);
     return DB::kOK;
@@ -100,7 +101,7 @@ namespace ycsbc
       if (db_->Put(key, p.second))
       {
         cerr << "Insert error" << endl;
-        exit(0);
+        return DB::kErrorConflict;
       }
     }
     return DB::kOK;
@@ -111,7 +112,7 @@ namespace ycsbc
     if (db_->Delete(key))
     {
       cerr << "Delete error" << endl;
-      exit(0);
+      return DB::kErrorConflict;
     }
     return DB::kOK;
   }
@@ -121,7 +122,7 @@ namespace ycsbc
     if (db_->Special(command))
     {
       std::cerr << "Send special command error" << std::endl;
-      exit(0);
+      return DB::kErrorConflict;
     } else {
       std::cout << "Special Command: " << command << ", Send SUCCESS" << std::endl;
     }

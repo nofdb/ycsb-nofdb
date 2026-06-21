@@ -12,6 +12,7 @@
 #include <memory>
 #include <numeric>
 #include <mutex>
+#include <condition_variable>
 #include <utility>
 
 #include <rocksdb/db.h>
@@ -33,6 +34,8 @@ DEFINE_string(server_mode, "rpc_replicated",
               "Server replication mode: single, rpc_replicated, or storage_replicated");
 DEFINE_string(storage_backend, "plain",
               "RocksDB backend: plain, ext4, or blobfs_rep_bdev");
+DEFINE_int32(phase_barrier_timeout_ms, 30000,
+             "Maximum time for PAUSE to wait for server-side phase finalization");
 
 using test::PerfRequest;
 using test::PerfReply;
@@ -168,9 +171,7 @@ public:
 
     if (request->type() == test::PAUSE)
     {
-      // trigger recorder once
-      this->pause_flag_.store(true, std::memory_order_release);
-      reply->set_ok(true);
+      reply->set_ok(this->PauseAndWaitForPhase());
     }
     else if (request->type() == test::STOP)
     {
@@ -213,6 +214,31 @@ public:
   }
 
 private:
+  bool PauseAndWaitForPhase()
+  {
+    uint64_t target_phase = 0;
+    {
+      std::lock_guard<std::mutex> lock(phase_mutex_);
+      target_phase = completed_phase_count_ + 1;
+    }
+
+    this->pause_flag_.store(true, std::memory_order_release);
+
+    std::unique_lock<std::mutex> lock(phase_mutex_);
+    const bool completed = phase_cv_.wait_for(
+        lock, std::chrono::milliseconds(FLAGS_phase_barrier_timeout_ms), [this, target_phase]() {
+          return completed_phase_count_ >= target_phase ||
+                 stop_flag_.load(std::memory_order_acquire);
+        });
+    if (!completed) {
+      std::cerr << "PAUSE phase barrier timed out on " << server_address_
+                << " target_phase=" << target_phase
+                << " completed_phase_count=" << completed_phase_count_
+                << std::endl;
+    }
+    return completed;
+  }
+
   void MonitorCPUUsage(std::vector<double> &server_cpu_utilizations) 
   {
     while (!this->stop_flag_.load(std::memory_order_acquire)) 
@@ -351,6 +377,11 @@ private:
       start_timing_flag_.store(false, std::memory_order_release); // 重置 start
       pause_flag_.store(false, std::memory_order_release); // 重置 Pause
       record_cnt += 1; // Load -> Run
+      {
+        std::lock_guard<std::mutex> lock(phase_mutex_);
+        completed_phase_count_ = static_cast<uint64_t>(record_cnt);
+      }
+      phase_cv_.notify_all();
       
       if (to_stop_flag_.load(std::memory_order_acquire) && (record_cnt == 2)){ // 判断是否结束
         stop_flag_.store(true, std::memory_order_release);
@@ -635,8 +666,11 @@ private:
 
   std::string server_address_;
   std::mutex stats_mutex_;
+  std::mutex phase_mutex_;
+  std::condition_variable phase_cv_;
   std::mutex replica_channels_mutex_;
   std::map<std::string, std::unique_ptr<brpc::Channel>> replica_channels_;
+  uint64_t completed_phase_count_{0};
 
   std::thread cpu_monitor_;
   uint64_t last_total_time_ = 0;

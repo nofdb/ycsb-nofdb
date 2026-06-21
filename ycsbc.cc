@@ -300,7 +300,7 @@ int main(const int argc, const char *argv[]) {
   }
   duration = timer.GetDurationMs();
   // Send Special Command
-  db->Special("PAUSE");
+  const int pause_rc = db->Special("PAUSE");
 
 #ifdef QPS_RECORD
   record_stop_flag.store(true); // 通知QPS记录线程退出
@@ -308,6 +308,15 @@ int main(const int argc, const char *argv[]) {
       qps_thread_load.join();
   }
 #endif
+
+  if (pause_rc != ycsbc::DB::kOK) {
+    std::cerr << "Special Command: PAUSE failed, rc=" << pause_rc << std::endl;
+#ifdef YCSB_USE_GLOG
+    google::ShutdownGoogleLogging();
+#endif
+    delete db;
+    return EXIT_FAILURE;
+  }
 
   for (int i = 1; i < num_threads; i++) {
     hists[0]->Merge(*hists[i]);
@@ -367,7 +376,15 @@ int main(const int argc, const char *argv[]) {
 
   if (load_only) {
     if (send_stop_on_exit) {
-      db->Special("STOP");
+      const int stop_rc = db->Special("STOP");
+      if (stop_rc != ycsbc::DB::kOK) {
+        std::cerr << "Special Command: STOP failed, rc=" << stop_rc << std::endl;
+#ifdef YCSB_USE_GLOG
+        google::ShutdownGoogleLogging();
+#endif
+        delete db;
+        return EXIT_FAILURE;
+      }
     }
 #ifdef YCSB_USE_GLOG
     google::ShutdownGoogleLogging();
@@ -494,15 +511,20 @@ int main(const int argc, const char *argv[]) {
   // Send Special Command after exporting YCSB latency statistics. Some storage
   // backends may need extra teardown handling inside STOP, and the benchmark
   // result should already be durable before that backend-specific path runs.
+  int final_rc = 0;
   if (send_stop_on_exit) {
-    db->Special("STOP");
+    const int stop_rc = db->Special("STOP");
+    if (stop_rc != ycsbc::DB::kOK) {
+      std::cerr << "Special Command: STOP failed, rc=" << stop_rc << std::endl;
+      final_rc = EXIT_FAILURE;
+    }
   }
 
 #ifdef YCSB_USE_GLOG
   google::ShutdownGoogleLogging();
 #endif
   delete db;
-  return 0;
+  return final_rc;
 }
 
 string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) {
