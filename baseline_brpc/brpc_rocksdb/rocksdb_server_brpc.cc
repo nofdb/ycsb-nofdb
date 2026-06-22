@@ -193,11 +193,12 @@ public:
     else if (request->type() == test::STOP)
     {
       // STOP is sent after the harness has completed and exported the measured
-      // phase. Close RocksDB/BlobFS while the process is still healthy, then
-      // ask the bRPC server thread to exit gracefully.
+      // phase. Keep storage teardown out of the bRPC worker thread: BlobFS over
+      // replicated bdev owns RDMA resources, and releasing them while bRPC RDMA
+      // workers are still active can trigger mlx5 teardown faults. The service
+      // destructor closes RocksDB/BlobFS after the bRPC server has stopped.
       this->pause_flag_.store(true, std::memory_order_release);
       this->to_stop_flag_.store(true, std::memory_order_release);
-      const bool close_ok = CloseStorage();
       this->stop_flag_.store(true, std::memory_order_release);
       {
         std::lock_guard<std::mutex> lock(phase_mutex_);
@@ -205,7 +206,7 @@ public:
       }
       phase_cv_.notify_all();
       g_shutdown_server_flag.store(true, std::memory_order_release);
-      reply->set_ok(close_ok);
+      reply->set_ok(true);
     }
     else
     {
