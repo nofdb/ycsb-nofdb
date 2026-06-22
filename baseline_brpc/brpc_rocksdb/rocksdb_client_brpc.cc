@@ -39,6 +39,7 @@ RocksDBClientBrpc::RocksDBClientBrpc(
     int rdma_prepared_qp_cnt, const std::string &replication_mode)
     : replication_factor_(replication_factor),
       attach_replica_addresses_(replication_mode == "rpc_replicated"),
+      route_by_key_(replication_mode == "storage_replicated"),
       latency_breakdown_(latency_breakdown ||
                          EnvEnabled("NOFDB_EVAL_BRPC_ROCKSDB_LATENCY_BREAKDOWN")),
       sample_start_op_(sample_start_op),
@@ -120,6 +121,29 @@ RocksDBClientBrpc::RocksDBClientBrpc(
 
 brpc::Channel *RocksDBClientBrpc::PrimaryChannel() {
   return channels_.front().get();
+}
+
+brpc::Channel *RocksDBClientBrpc::ChannelForKey(const std::string &key) {
+  if (!route_by_key_ || channels_.size() <= 1) {
+    return PrimaryChannel();
+  }
+  return channels_[RouteIndexForKey(key)].get();
+}
+
+size_t RocksDBClientBrpc::RouteIndexForKey(const std::string &key) const {
+  if (channels_.empty()) {
+    return 0;
+  }
+  return static_cast<size_t>(HashKey(key) % channels_.size());
+}
+
+uint64_t RocksDBClientBrpc::HashKey(const std::string &key) const {
+  uint64_t hash = 1469598103934665603ULL;
+  for (unsigned char ch : key) {
+    hash ^= static_cast<uint64_t>(ch);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
 }
 
 std::vector<std::string> RocksDBClientBrpc::ParseServerAddresses(
@@ -222,7 +246,7 @@ int RocksDBClientBrpc::RunUnary(const std::string &operation, PerfRequest *reque
   }
 
   brpc::Controller cntl;
-  test::PerfTest_Stub stub(PrimaryChannel());
+  test::PerfTest_Stub stub(ChannelForKey(request->key()));
   uint64_t start_ns = NowNs();
   if (trace) {
     spans.push_back(MakeSpan("ycsb_client", "client", "client_send", op_id,

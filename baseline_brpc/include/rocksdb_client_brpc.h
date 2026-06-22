@@ -64,6 +64,9 @@ public:
 private:
   int RunUnary(const std::string &operation, PerfRequest *request, PerfReply *reply);
   brpc::Channel* PrimaryChannel();
+  brpc::Channel* ChannelForKey(const std::string &key);
+  size_t RouteIndexForKey(const std::string &key) const;
+  uint64_t HashKey(const std::string &key) const;
   std::vector<std::string> ParseServerAddresses(const std::string &server_address);
   bool ShouldTrace(uint64_t op_id) const;
   uint64_t NextOpId();
@@ -87,6 +90,7 @@ private:
   std::vector<std::unique_ptr<brpc::Channel>> channels_;
   int replication_factor_;
   bool attach_replica_addresses_;
+  bool route_by_key_;
   bool latency_breakdown_;
   uint64_t sample_start_op_;
   uint64_t sample_limit_;

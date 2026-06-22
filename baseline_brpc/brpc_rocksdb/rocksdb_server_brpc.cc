@@ -2,22 +2,32 @@
 #include <brpc/channel.h>
 #include <brpc/server.h>
 #include <brpc/rdma/rdma_helper.h>
+#include <infiniband/verbs.h>
 
 #include <thread>
 #include <chrono>
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <mutex>
 #include <condition_variable>
+#include <exception>
+#include <iostream>
 #include <utility>
 
 #include <rocksdb/db.h>
 #include <rocksdb/slice.h>
 #include <rocksdb/options.h>
+
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+#include "blobfs_rocksdb/rocksdb_blobfs_env.h"
+#endif
 
 #include "test.pb.h"
 #include "cpu_utilization.h"
@@ -36,6 +46,23 @@ DEFINE_string(storage_backend, "plain",
               "RocksDB backend: plain, ext4, or blobfs_rep_bdev");
 DEFINE_int32(phase_barrier_timeout_ms, 30000,
              "Maximum time for PAUSE to wait for server-side phase finalization");
+DEFINE_string(blobfs_spdk_json, "",
+              "SPDK JSON config used when storage_backend=blobfs_rep_bdev");
+DEFINE_string(blobfs_bdev, "",
+              "BlobFS bdev name used when storage_backend=blobfs_rep_bdev; "
+              "use a split child bdev such as ReplicatedBdev0p0");
+DEFINE_uint64(blobfs_cache_size_mb, 4096,
+              "BlobFS cache size in MiB when storage_backend=blobfs_rep_bdev");
+DEFINE_string(blobfs_monitor_bdev, "ReplicatedBdev0",
+              "Replicated bdev monitor name for BlobFS storage backend");
+DEFINE_bool(blobfs_env_latency_monitor, true,
+            "Enable BlobFS Env latency monitor for BlobFS storage backend");
+DEFINE_string(blobfs_load_monitor_output, "",
+              "Optional BlobFS/replicated-bdev monitor JSON after load phase");
+DEFINE_string(blobfs_run_monitor_output, "",
+              "Optional BlobFS/replicated-bdev monitor JSON after run phase");
+DEFINE_bool(blobfs_reset_monitor_after_load, true,
+            "Reset BlobFS/replicated-bdev monitor after exporting load phase");
 
 using test::PerfRequest;
 using test::PerfReply;
@@ -123,25 +150,14 @@ public:
   PerfTestImpl(const std::string &server_addr, const std::string &db_path) 
   : server_address_(server_addr), db_path_(db_path)
   {
-    rocksdb::Options options;
-    // optimize rocksdb for Level-Styele Compaction
-    options.OptimizeLevelStyleCompaction();
-    // Rocksdb Internal Threads pool
-    options.IncreaseParallelism(8);
-    // create the DB if it's not already present
-    options.create_if_missing = true;
-    // * set direct io and direct reads, same as rubbledb
-    options.use_direct_io_for_flush_and_compaction = true;
-    options.use_direct_reads = true;
-    if (FLAGS_storage_backend != "plain" && FLAGS_storage_backend != "ext4") {
-      std::cerr << "Unsupported storage_backend=" << FLAGS_storage_backend
-                << " in rocksdb_server_brpc. BlobFS/rep-bdev requires a "
-                << "dedicated backend build." << std::endl;
-      std::abort();
-    }
+    rocksdb::Options options = BuildRocksDBOptions();
     // open rocksdb
     rocksdb::Status s = rocksdb::DB::Open(options, db_path_, &db_);
-    assert(s.ok());
+    if (!s.ok()) {
+      std::cerr << "Failed to open RocksDB at " << db_path_
+                << ": " << s.ToString() << std::endl;
+      std::abort();
+    }
     std::cout << "Rocksdb opened: " << db_path_ << std::endl;
     
     cpu_monitor_ = std::thread(&PerfTestImpl::MonitorCPUUsage, this, std::ref(this->server_stats_.cpu_utilizations));
@@ -150,14 +166,15 @@ public:
 
   ~PerfTestImpl() 
   {
+    stop_flag_.store(true, std::memory_order_release);
+    phase_cv_.notify_all();
     if (cpu_monitor_.joinable()) {
       cpu_monitor_.join();
     }
     if (stats_recorder_.joinable()){
       stats_recorder_.join();
     }
-    db_->Close();
-    delete db_;
+    CloseStorage();
     std::cout << "\nRocksDB Server: " << this->server_address_ << " is shutting down......\n" << std::endl;
   }
 
@@ -175,10 +192,20 @@ public:
     }
     else if (request->type() == test::STOP)
     {
-      // trigger recorder once, and then shut down server
+      // STOP is sent after the harness has completed and exported the measured
+      // phase. Close RocksDB/BlobFS while the process is still healthy, then
+      // ask the bRPC server thread to exit gracefully.
       this->pause_flag_.store(true, std::memory_order_release);
       this->to_stop_flag_.store(true, std::memory_order_release);
-      reply->set_ok(true);
+      const bool close_ok = CloseStorage();
+      this->stop_flag_.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lock(phase_mutex_);
+        completed_phase_count_ = std::max<uint64_t>(completed_phase_count_, 2);
+      }
+      phase_cv_.notify_all();
+      g_shutdown_server_flag.store(true, std::memory_order_release);
+      reply->set_ok(close_ok);
     }
     else
     {
@@ -214,6 +241,87 @@ public:
   }
 
 private:
+  rocksdb::Options BuildRocksDBOptions()
+  {
+    rocksdb::Options options;
+    // optimize rocksdb for Level-Styele Compaction
+    options.OptimizeLevelStyleCompaction();
+    // Rocksdb Internal Threads pool
+    options.IncreaseParallelism(8);
+    // create the DB if it's not already present
+    options.create_if_missing = true;
+    // * set direct io and direct reads, same as rubbledb
+    options.use_direct_io_for_flush_and_compaction = true;
+    options.use_direct_reads = true;
+
+    if (FLAGS_storage_backend == "plain" || FLAGS_storage_backend == "ext4") {
+      return options;
+    }
+
+    if (FLAGS_storage_backend != "blobfs_rep_bdev") {
+      std::cerr << "Unsupported storage_backend=" << FLAGS_storage_backend
+                << " in rocksdb_server_brpc" << std::endl;
+      std::abort();
+    }
+
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+    try {
+      blobfs_rocksdb::BlobfsEnvConfig config;
+      config.db_directory = db_path_;
+      config.spdk_json_config = FLAGS_blobfs_spdk_json;
+      config.blobfs_bdev_name = FLAGS_blobfs_bdev;
+      config.cache_size_mb = FLAGS_blobfs_cache_size_mb;
+      config.monitor_bdev_name = FLAGS_blobfs_monitor_bdev;
+      config.enable_env_latency_monitor = FLAGS_blobfs_env_latency_monitor;
+      blobfs_env_.reset(new blobfs_rocksdb::BlobfsEnvHandle(config));
+      options.env = blobfs_env_->env();
+      std::string error_message;
+      if (!blobfs_env_->ResetMonitor(&error_message)) {
+        std::cerr << "WARN: failed to reset BlobFS/replicated-bdev monitor: "
+                  << error_message << std::endl;
+      }
+      return options;
+    } catch (const std::exception &ex) {
+      std::cerr << "Failed to initialize BlobFS RocksDB Env: "
+                << ex.what() << std::endl;
+      std::abort();
+    }
+#else
+    std::cerr << "storage_backend=blobfs_rep_bdev requested, but "
+              << "rocksdb_server_brpc was built without BlobFS support"
+              << std::endl;
+    std::abort();
+#endif
+  }
+
+  void ExportBlobfsMonitorForPhase(int record_index)
+  {
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+    if (!blobfs_env_) {
+      return;
+    }
+    const std::string output_path =
+        record_index == 0 ? FLAGS_blobfs_load_monitor_output
+                          : FLAGS_blobfs_run_monitor_output;
+    if (!output_path.empty()) {
+      std::string error_message;
+      if (!blobfs_env_->ExportMonitorJson(output_path, &error_message)) {
+        std::cerr << "WARN: failed to export BlobFS/replicated-bdev monitor to "
+                  << output_path << ": " << error_message << std::endl;
+      }
+    }
+    if (record_index == 0 && FLAGS_blobfs_reset_monitor_after_load) {
+      std::string error_message;
+      if (!blobfs_env_->ResetMonitor(&error_message)) {
+        std::cerr << "WARN: failed to reset BlobFS/replicated-bdev monitor "
+                  << "after load: " << error_message << std::endl;
+      }
+    }
+#else
+    (void)record_index;
+#endif
+  }
+
   bool PauseAndWaitForPhase()
   {
     uint64_t target_phase = 0;
@@ -260,16 +368,25 @@ private:
     PerfTimer timer;
     int record_cnt = 0;
 
-    while (record_cnt < 2) // between 'load' and 'run' stage idle time
+    while (record_cnt < 2 && !stop_flag_.load(std::memory_order_acquire)) // between 'load' and 'run' stage idle time
     {
-      while (!start_timing_flag_.load(std::memory_order_acquire)) // 等待开始（由 KV 请求触发）
+      while (!start_timing_flag_.load(std::memory_order_acquire) &&
+             !stop_flag_.load(std::memory_order_acquire)) // 等待开始（由 KV 请求触发）
       {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
+      if (stop_flag_.load(std::memory_order_acquire)) {
+        break;
+      }
       timer.Reset(); // 开始计时，重置 timer
-      while (!pause_flag_.load(std::memory_order_acquire)) // 等待 Pause (由 Sepcial 请求触发)
+      while (!pause_flag_.load(std::memory_order_acquire) &&
+             !stop_flag_.load(std::memory_order_acquire)) // 等待 Pause (由 Sepcial 请求触发)
       {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (stop_flag_.load(std::memory_order_acquire) &&
+          !pause_flag_.load(std::memory_order_acquire)) {
+        break;
       }
       // eplased time of Load/Run
       double eplased_time_us = timer.GetDurationUs();
@@ -372,6 +489,7 @@ private:
         printf("QPS (k): %.2lf\n", qps);
       }
       printf("Avg CPU utilization (percent): %.2lf\n", avg_cpu_utilization);
+      ExportBlobfsMonitorForPhase(record_cnt);
 
       // 收尾
       start_timing_flag_.store(false, std::memory_order_release); // 重置 start
@@ -454,10 +572,15 @@ private:
            request->type() == test::DELETE;
   }
 
-  bool ApplyLocalRequest(const PerfRequest* request, PerfReply* reply,
-                         const std::string &role)
-  {
-    rocksdb::Status s;
+	  bool ApplyLocalRequest(const PerfRequest* request, PerfReply* reply,
+	                         const std::string &role)
+	  {
+	    if (db_ == nullptr) {
+	      std::cerr << "RocksDB request rejected after storage close" << std::endl;
+	      reply->set_ok(false);
+	      return false;
+	    }
+	    rocksdb::Status s;
     int iterations = 0;
     int record_cnt = 0;
     std::string value;
@@ -662,7 +785,32 @@ private:
 
   // rocksdb related
   std::string db_path_;                   // rocksdb path
-  rocksdb::DB *db_;                       // rocksdb instance
+  rocksdb::DB *db_{nullptr};              // rocksdb instance
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+  std::unique_ptr<blobfs_rocksdb::BlobfsEnvHandle> blobfs_env_;
+#endif
+  bool CloseStorage()
+  {
+    bool ok = true;
+    if (db_ != nullptr) {
+      rocksdb::Status close_status = db_->Close();
+      if (!close_status.ok()) {
+        ok = false;
+        std::cerr << "WARN: RocksDB close failed on " << server_address_
+                  << ": " << close_status.ToString() << std::endl;
+      }
+      delete db_;
+      db_ = nullptr;
+      std::cout << "RocksDB closed: " << db_path_ << std::endl;
+    }
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+    if (blobfs_env_ != nullptr) {
+      blobfs_env_.reset();
+      std::cout << "BlobFS RocksDB Env closed: " << db_path_ << std::endl;
+    }
+#endif
+    return ok;
+  }
 
   std::string server_address_;
   std::mutex stats_mutex_;
@@ -731,6 +879,29 @@ int main(int argc, char* argv[])
   g_enable_stats = FLAGS_is_single; // if "is_single", enable stats. else disable stats
   std::string db_path = FLAGS_db_path;
   bool use_rdma = FLAGS_use_rdma;
+
+#if BRPC_WITH_RDMA
+  if (use_rdma) {
+    std::cerr << "Pre-initializing bRPC RDMA before RocksDB/SPDK"
+              << std::endl;
+    const int fork_init_rc = ibv_fork_init();
+    if (fork_init_rc != 0) {
+      std::cerr << "FATAL: early ibv_fork_init failed rc=" << fork_init_rc
+                << " errno=" << errno << " (" << std::strerror(errno)
+                << ")" << std::endl;
+      return 2;
+    }
+    brpc::rdma::GlobalRdmaInitializeOrDie();
+    std::cerr << "bRPC RDMA pre-initialized before RocksDB/SPDK"
+              << std::endl;
+  }
+#else
+  if (use_rdma) {
+    std::cerr << "RDMA requested but bRPC was built without RDMA support"
+              << std::endl;
+    return 2;
+  }
+#endif
   
   std::cout << "Enable statistics: " << g_enable_stats << std::endl;
   std::cout << "WAL enabled: " << FLAGS_wal_enabled << std::endl;

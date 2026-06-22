@@ -15,9 +15,14 @@ include(FindProtobuf)
 protobuf_generate_cpp(PROTO_SRC PROTO_HEADER "${CMAKE_SOURCE_DIR}/../proto/test.proto")
 
 set(NOFDB_DEPS_PREFIX "" CACHE PATH "Optional common install prefix for dependencies")
+set(NOFDB_ROOT "" CACHE PATH "NoFDB repository root, required for BlobFS backend")
+set(NOFDB_SPDK_ROOT "" CACHE PATH "SPDK root, required for BlobFS backend")
 set(NOFDB_BRPC_PREFIX "" CACHE PATH "Install prefix for default-mode brpc-nofdb")
 set(NOFDB_BRPC_SOURCE_DIR "" CACHE PATH "Optional brpc-nofdb source directory")
 set(NOFDB_ROCKSDB_PREFIX "" CACHE PATH "Install prefix for native RocksDB")
+option(BRPC_ROCKSDB_BLOBFS_BACKEND "Build BlobFS/replicated-bdev backend support" OFF)
+option(BRPC_ROCKSDB_BLOBFS_NO_RTTI
+    "Build BlobFS RocksDB Env sources without RTTI to match native RocksDB" ON)
 
 set(NOFDB_BRPC_HINT_LIBS
     "${NOFDB_BRPC_PREFIX}/lib"
@@ -63,6 +68,88 @@ message(STATUS "STATS_RECORDER: ${STATS_RECORDER}")
 
 option(BUILD_RTC_SERVER "Build the RTC variant server" OFF)
 message(STATUS "BUILD_RTC_SERVER: ${BUILD_RTC_SERVER}")
+message(STATUS "BRPC_ROCKSDB_BLOBFS_BACKEND: ${BRPC_ROCKSDB_BLOBFS_BACKEND}")
+message(STATUS "BRPC_ROCKSDB_BLOBFS_NO_RTTI: ${BRPC_ROCKSDB_BLOBFS_NO_RTTI}")
+
+set(BRPC_ROCKSDB_EXTRA_SOURCES)
+set(BRPC_ROCKSDB_EXTRA_INCLUDE_DIRS)
+set(BRPC_ROCKSDB_EXTRA_COMPILE_OPTIONS)
+set(BRPC_ROCKSDB_EXTRA_LINK_LIBS)
+
+if(BRPC_ROCKSDB_BLOBFS_BACKEND)
+    if(NOT NOFDB_ROOT)
+        message(FATAL_ERROR "NOFDB_ROOT is required when BRPC_ROCKSDB_BLOBFS_BACKEND=ON")
+    endif()
+    if(NOT NOFDB_SPDK_ROOT)
+        message(FATAL_ERROR "NOFDB_SPDK_ROOT is required when BRPC_ROCKSDB_BLOBFS_BACKEND=ON")
+    endif()
+    if(NOT EXISTS "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
+        message(FATAL_ERROR
+            "SPDK BlobFS RocksDB Env source not found: "
+            "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
+    endif()
+
+    find_package(PkgConfig REQUIRED)
+    set(BRPC_ROCKSDB_SPDK_PKG_CONFIG_PATH "${NOFDB_SPDK_ROOT}/build/lib/pkgconfig")
+    if(NOT IS_DIRECTORY "${BRPC_ROCKSDB_SPDK_PKG_CONFIG_PATH}")
+        message(FATAL_ERROR
+            "SPDK pkg-config directory not found: "
+            "${BRPC_ROCKSDB_SPDK_PKG_CONFIG_PATH}. Build deps/spdk-nofdb "
+            "before enabling BRPC_ROCKSDB_BLOBFS_BACKEND.")
+    endif()
+    set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${BRPC_ROCKSDB_SPDK_PKG_CONFIG_PATH}")
+    execute_process(
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --cflags
+            spdk_event spdk_event_bdev spdk_env_dpdk
+        OUTPUT_VARIABLE BRPC_ROCKSDB_SPDK_CFLAGS_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE BRPC_ROCKSDB_SPDK_CFLAGS_RESULT)
+    execute_process(
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --libs
+            spdk_event spdk_event_bdev spdk_env_dpdk
+        OUTPUT_VARIABLE BRPC_ROCKSDB_SPDK_LIBS_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE BRPC_ROCKSDB_SPDK_LIBS_RESULT)
+    execute_process(
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --libs --static spdk_syslibs
+        OUTPUT_VARIABLE BRPC_ROCKSDB_SPDK_SYSLIBS_RAW
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE BRPC_ROCKSDB_SPDK_SYSLIBS_RESULT)
+    if(NOT BRPC_ROCKSDB_SPDK_CFLAGS_RESULT EQUAL 0 OR
+       NOT BRPC_ROCKSDB_SPDK_LIBS_RESULT EQUAL 0 OR
+       NOT BRPC_ROCKSDB_SPDK_SYSLIBS_RESULT EQUAL 0)
+        message(FATAL_ERROR
+            "pkg-config failed for SPDK BlobFS linkage. "
+            "PKG_CONFIG_PATH=${BRPC_ROCKSDB_SPDK_PKG_CONFIG_PATH}")
+    endif()
+    separate_arguments(BRPC_ROCKSDB_SPDK_CFLAGS UNIX_COMMAND
+        "${BRPC_ROCKSDB_SPDK_CFLAGS_RAW}")
+    separate_arguments(BRPC_ROCKSDB_SPDK_LIBS UNIX_COMMAND
+        "${BRPC_ROCKSDB_SPDK_LIBS_RAW}")
+    separate_arguments(BRPC_ROCKSDB_SPDK_SYSLIBS UNIX_COMMAND
+        "${BRPC_ROCKSDB_SPDK_SYSLIBS_RAW}")
+
+    list(APPEND BRPC_ROCKSDB_EXTRA_SOURCES
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
+        "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
+    list(APPEND BRPC_ROCKSDB_EXTRA_INCLUDE_DIRS
+        "${NOFDB_ROOT}"
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/include"
+        "${NOFDB_ROOT}/src/storage/replicated_bdev/include"
+        "${NOFDB_ROOT}/src/storage/replicated_bdev/src/spdk"
+        "${NOFDB_SPDK_ROOT}/include")
+    list(APPEND BRPC_ROCKSDB_EXTRA_COMPILE_OPTIONS
+        ${BRPC_ROCKSDB_SPDK_CFLAGS})
+    list(APPEND BRPC_ROCKSDB_EXTRA_LINK_LIBS
+        -Wl,--whole-archive
+        -Wl,-Bstatic
+        ${BRPC_ROCKSDB_SPDK_LIBS}
+        -Wl,-Bdynamic
+        -Wl,--no-whole-archive
+        ${BRPC_ROCKSDB_SPDK_SYSLIBS})
+endif()
 
 # find brpc installation
 find_path(BRPC_INCLUDE_DIR NAMES brpc/server.h HINTS ${NOFDB_BRPC_HINT_INCLUDES} REQUIRED)
@@ -116,6 +203,7 @@ include_directories(
   ${GLOG_INCLUDE_DIR}
   ${Protobuf_INCLUDE_DIRS}
   ${PROJECT_INCLUDE_DIR}
+  ${BRPC_ROCKSDB_EXTRA_INCLUDE_DIRS}
   ${CMAKE_CURRENT_BINARY_DIR}
 )
 
@@ -127,11 +215,27 @@ message(STATUS "INCLUDE_DIRS: ${ROCKSDB_INCLUDE_DIR} ${BRPC_INCLUDE_DIR} ${PROJE
 add_executable(rocksdb_server_brpc 
               ${CMAKE_SOURCE_DIR}/rocksdb_client_brpc.cc
               ${CMAKE_SOURCE_DIR}/rocksdb_server_brpc.cc
+              ${BRPC_ROCKSDB_EXTRA_SOURCES}
               ${PROTO_SRC} ${PROTO_HEADER})
+target_compile_definitions(rocksdb_server_brpc PRIVATE BRPC_WITH_RDMA=1)
+
+if(BRPC_ROCKSDB_BLOBFS_BACKEND)
+  target_compile_definitions(rocksdb_server_brpc PRIVATE BRPC_ROCKSDB_ENABLE_BLOBFS)
+  target_compile_options(rocksdb_server_brpc PRIVATE ${BRPC_ROCKSDB_EXTRA_COMPILE_OPTIONS})
+  if(BRPC_ROCKSDB_BLOBFS_NO_RTTI)
+    set_source_files_properties(
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
+        "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
+        "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc"
+        PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+  endif()
+endif()
 
 target_link_libraries(rocksdb_server_brpc
                       ${BRPC_LIB}
                       ${ROCKSDB_STATIC_LIB}
+                      ${BRPC_ROCKSDB_EXTRA_LINK_LIBS}
                       ${DYNAMIC_LIB}
                       -lpthread -ldl -lrt -lsnappy -lgflags -lz -lbz2 -llz4 -lzstd
                       -lssl -lcrypto)
