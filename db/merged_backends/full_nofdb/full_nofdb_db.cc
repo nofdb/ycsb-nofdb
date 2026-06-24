@@ -231,6 +231,13 @@ FullNoFDB::BuildNativeClientOptions(
       ParseInt(props, "nofdb_tcp_rcvbuf_bytes", 0);
   options.tcp.socket_sndbuf_bytes =
       ParseInt(props, "nofdb_tcp_sndbuf_bytes", 0);
+  options.tcp.socket_priority =
+      ParseInt(props, "nofdb_tcp_socket_priority", -1);
+  if (options.tcp.socket_priority < -1 ||
+      options.tcp.socket_priority > 255) {
+    throw std::invalid_argument(
+        "nofdb_tcp_socket_priority must be -1 or in [0, 255]");
+  }
   options.tcp.tcp_nodelay = ParseBool(props, "nofdb_tcp_nodelay", true);
   options.tcp.tcp_quickack = ParseBool(props, "nofdb_tcp_quickack", true);
 
@@ -255,6 +262,16 @@ FullNoFDB::BuildNativeClientOptions(
       ParseSizeT(props, "nofdb_rdma_buffer_size", 64ULL * 1024ULL);
   options.rdma.poll_cq_batch =
       ParseUint32(props, "nofdb_rdma_poll_cq_batch", 32);
+  const int rdma_traffic_class =
+      ParseInt(props, "nofdb_rdma_traffic_class", -1);
+  if (rdma_traffic_class < -1 || rdma_traffic_class > 255) {
+    throw std::invalid_argument(
+        "nofdb_rdma_traffic_class must be -1 or in [0, 255]");
+  }
+  if (rdma_traffic_class >= 0) {
+    options.rdma.traffic_class_set = true;
+    options.rdma.traffic_class = static_cast<uint8_t>(rdma_traffic_class);
+  }
   options.max_response_size =
       ParseSizeT(props, "max_response_size", 64ULL * 1024ULL * 1024ULL);
 
