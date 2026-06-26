@@ -27,6 +27,7 @@
 
 #ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
 #include "blobfs_rocksdb/rocksdb_blobfs_env.h"
+#include "replicated_bdev/trace/per_request_trace.h"
 #endif
 
 #include "test.pb.h"
@@ -61,8 +62,14 @@ DEFINE_string(blobfs_load_monitor_output, "",
               "Optional BlobFS/replicated-bdev monitor JSON after load phase");
 DEFINE_string(blobfs_run_monitor_output, "",
               "Optional BlobFS/replicated-bdev monitor JSON after run phase");
+DEFINE_string(blobfs_load_trace_output, "",
+              "Optional BlobFS/replicated-bdev per-bdev-request trace JSON after load phase");
+DEFINE_string(blobfs_run_trace_output, "",
+              "Optional BlobFS/replicated-bdev per-bdev-request trace JSON after run phase");
 DEFINE_bool(blobfs_reset_monitor_after_load, true,
             "Reset BlobFS/replicated-bdev monitor after exporting load phase");
+DEFINE_bool(blobfs_reset_trace_after_load, true,
+            "Reset BlobFS/replicated-bdev trace after exporting load phase");
 
 using test::PerfRequest;
 using test::PerfReply;
@@ -190,6 +197,10 @@ public:
     {
       reply->set_ok(this->PauseAndWaitForPhase());
     }
+    else if (request->type() == test::RECOVER)
+    {
+      reply->set_ok(this->WarmupReplicaChannels(request));
+    }
     else if (request->type() == test::STOP)
     {
       // STOP is sent after the harness has completed and exported the measured
@@ -281,6 +292,10 @@ private:
         std::cerr << "WARN: failed to reset BlobFS/replicated-bdev monitor: "
                   << error_message << std::endl;
       }
+      if (!blobfs_env_->ResetTrace(&error_message)) {
+        std::cerr << "WARN: failed to reset BlobFS/replicated-bdev trace: "
+                  << error_message << std::endl;
+      }
       return options;
     } catch (const std::exception &ex) {
       std::cerr << "Failed to initialize BlobFS RocksDB Env: "
@@ -315,6 +330,34 @@ private:
       std::string error_message;
       if (!blobfs_env_->ResetMonitor(&error_message)) {
         std::cerr << "WARN: failed to reset BlobFS/replicated-bdev monitor "
+                  << "after load: " << error_message << std::endl;
+      }
+    }
+#else
+    (void)record_index;
+#endif
+  }
+
+  void ExportBlobfsTraceForPhase(int record_index)
+  {
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+    if (!blobfs_env_) {
+      return;
+    }
+    const std::string output_path =
+        record_index == 0 ? FLAGS_blobfs_load_trace_output
+                          : FLAGS_blobfs_run_trace_output;
+    if (!output_path.empty()) {
+      std::string error_message;
+      if (!blobfs_env_->ExportTraceJson(output_path, &error_message)) {
+        std::cerr << "WARN: failed to export BlobFS/replicated-bdev trace to "
+                  << output_path << ": " << error_message << std::endl;
+      }
+    }
+    if (record_index == 0 && FLAGS_blobfs_reset_trace_after_load) {
+      std::string error_message;
+      if (!blobfs_env_->ResetTrace(&error_message)) {
+        std::cerr << "WARN: failed to reset BlobFS/replicated-bdev trace "
                   << "after load: " << error_message << std::endl;
       }
     }
@@ -491,6 +534,7 @@ private:
       }
       printf("Avg CPU utilization (percent): %.2lf\n", avg_cpu_utilization);
       ExportBlobfsMonitorForPhase(record_cnt);
+      ExportBlobfsTraceForPhase(record_cnt);
 
       // 收尾
       start_timing_flag_.store(false, std::memory_order_release); // 重置 start
@@ -513,6 +557,41 @@ private:
   {
     return FLAGS_latency_breakdown && request->has_trace_id() && request->has_op_id();
   }
+
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+  class ScopedBlobfsRequestTrace {
+   public:
+    ScopedBlobfsRequestTrace(bool enabled, int64_t op_id,
+                             const std::string& trace_id)
+        : enabled_(enabled),
+          previous_(replicated_bdev::CurrentExternalRequestTraceContext()) {
+      if (enabled_) {
+        replicated_bdev::SetCurrentExternalRequestTraceContext(
+            static_cast<std::uint64_t>(op_id), trace_id);
+      }
+    }
+
+    ~ScopedBlobfsRequestTrace() {
+      if (!enabled_) {
+        return;
+      }
+      if (previous_.op_id == 0 && previous_.trace_id.empty()) {
+        replicated_bdev::ClearCurrentExternalRequestTraceContext();
+      } else {
+        replicated_bdev::SetCurrentExternalRequestTraceContext(
+            previous_.op_id, previous_.trace_id);
+      }
+    }
+
+    ScopedBlobfsRequestTrace(const ScopedBlobfsRequestTrace&) = delete;
+    ScopedBlobfsRequestTrace& operator=(const ScopedBlobfsRequestTrace&) =
+        delete;
+
+   private:
+    bool enabled_ = false;
+    replicated_bdev::ExternalRequestTraceContext previous_;
+  };
+#endif
 
   void AddSpan(PerfReply* reply, const std::string &role,
                const std::string &event, const PerfRequest* request,
@@ -567,6 +646,53 @@ private:
     return raw;
   }
 
+  bool WarmupReplica(const std::string &address, int replica_index)
+  {
+    brpc::Channel* channel = ReplicaChannel(address);
+    if (channel == nullptr) {
+      return false;
+    }
+
+    for (int attempt = 1; attempt <= 20; ++attempt) {
+      PerfRequest warmup;
+      PerfReply warmup_reply;
+      warmup.set_type(test::RECOVER);
+      warmup.set_forwarded(true);
+      warmup.set_replica_index(replica_index);
+
+      brpc::Controller cntl;
+      cntl.set_timeout_ms(2000);
+      test::PerfTest_Stub stub(channel);
+      stub.Test(&cntl, &warmup, &warmup_reply, NULL);
+      if (!cntl.Failed() && warmup_reply.ok()) {
+        return true;
+      }
+      std::cerr << "Warmup replica failed: " << address
+                << " attempt=" << attempt
+                << " error=" << (cntl.Failed() ? cntl.ErrorText() : "reply_not_ok")
+                << std::endl;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+  }
+
+  bool WarmupReplicaChannels(const PerfRequest* request)
+  {
+    if (request->forwarded() || FLAGS_server_mode != "rpc_replicated") {
+      return true;
+    }
+
+    bool ok = true;
+    for (int i = 0; i < request->replica_addresses_size(); ++i) {
+      const std::string address = request->replica_addresses(i);
+      if (address == server_address_) {
+        continue;
+      }
+      ok = WarmupReplica(address, i) && ok;
+    }
+    return ok;
+  }
+
   bool IsWriteRequest(const PerfRequest* request) const
   {
     return request->type() == test::PUT || request->type() == test::UPDATE ||
@@ -589,6 +715,12 @@ private:
     rocksdb::WriteOptions wop;
     wop.disableWAL = !FLAGS_wal_enabled;
     wop.sync = FLAGS_sync_before_reply;
+#ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
+    const bool blobfs_request_trace =
+        FLAGS_storage_backend == "blobfs_rep_bdev" && TraceEnabled(request);
+    ScopedBlobfsRequestTrace blobfs_trace_scope(
+        blobfs_request_trace, request->op_id(), request->trace_id());
+#endif
 
     switch (request->type())
     {

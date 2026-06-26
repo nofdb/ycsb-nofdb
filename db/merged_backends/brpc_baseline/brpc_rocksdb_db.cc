@@ -56,12 +56,20 @@ namespace ycsbc
         std::stoi(props.GetProperty("brpc_rocksdb_rdma_prepared_qp_cnt", "1024"));
     std::string replication_mode =
         props.GetProperty("brpc_rocksdb_replication_mode", "rpc_replicated");
+    bool warmup_replicas =
+        BrpcBool(props, "brpc_rocksdb_warmup_replicas", false);
     db_ = new RocksDBClientBrpc(server_address_list, rdma_device, use_rdma_bool,
                                 rf, latency_breakdown, breakdown_dir,
                                 sample_start_op, sample_limit,
                                 rdma_pool_initial_mb, rdma_pool_increase_mb,
                                 rdma_pool_max_regions, rdma_prepared_qp_cnt,
                                 replication_mode);
+    if (warmup_replicas && replication_mode == "rpc_replicated" && rf > 1) {
+      if (db_->Special("WARMUP_REPLICAS") != 0) {
+        std::cerr << "bRPC RocksDB replica warmup failed" << std::endl;
+        exit(EXIT_FAILURE);
+      }
+    }
   }
 
   int BrpcRocksDB::Read(const std::string &table, const std::string &key,

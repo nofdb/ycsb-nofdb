@@ -129,6 +129,8 @@ option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
     "Enable source-aware NoFDB io engine traffic counter export" OFF)
 option(NOFDB_WAL_BUFFERED_NVMEOF_MODE
     "Build NoFDB/YCSB objects with WAL buffered NVMe-oF mode enabled" OFF)
+option(NOFDB_BACKGROUND_CHUNKED_WRITE
+    "Build NoFDB/YCSB objects with chunked background write enabled" ON)
 set(NOFDB_SPDK_ROOT "${NOFDB_ROOT}/deps/spdk-nofdb" CACHE PATH
     "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
@@ -141,6 +143,12 @@ message(STATUS "*** NOFDB_LOCAL_PROCESS_PROFILE: ${NOFDB_LOCAL_PROCESS_PROFILE}"
 message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
 message(STATUS "*** NOFDB_IO_ENGINE_BREAKDOWN_STATS: ${NOFDB_IO_ENGINE_BREAKDOWN_STATS}")
 message(STATUS "*** NOFDB_WAL_BUFFERED_NVMEOF_MODE: ${NOFDB_WAL_BUFFERED_NVMEOF_MODE}")
+message(STATUS "*** NOFDB_BACKGROUND_CHUNKED_WRITE: ${NOFDB_BACKGROUND_CHUNKED_WRITE}")
+if(NOFDB_BACKGROUND_CHUNKED_WRITE)
+    add_compile_definitions(NOFDB_BACKGROUND_CHUNKED_WRITE=1)
+else()
+    add_compile_definitions(NOFDB_BACKGROUND_CHUNKED_WRITE=0)
+endif()
 
 if(YCSB_NOFDB_BACKEND)
     add_compile_definitions(YCSB_NOFDB_BACKEND)
@@ -441,6 +449,8 @@ if(YCSB_NOFDB_ASYNC)
             "Enable source-aware NoFDB io engine traffic counters" FORCE)
         set(NOFDB_WAL_BUFFERED_NVMEOF_MODE "${NOFDB_WAL_BUFFERED_NVMEOF_MODE}" CACHE BOOL
             "Enable NoFDB WAL buffered NVMe-oF mode" FORCE)
+        set(NOFDB_BACKGROUND_CHUNKED_WRITE "${NOFDB_BACKGROUND_CHUNKED_WRITE}" CACHE BOOL
+            "Enable NoFDB chunked background write path" FORCE)
         add_subdirectory("${NOFDB_ROOT}/deps/rocksdb-nofdb"
             "${CMAKE_BINARY_DIR}/rocksdb-nofdb")
         set(NOFDB_ROCKSDB_TARGET rocksdb)

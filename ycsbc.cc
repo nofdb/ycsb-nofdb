@@ -236,6 +236,9 @@ int main(const int argc, const char *argv[]) {
   std::cout << "load_seconds: " << props.GetProperty("load_seconds", "0") << std::endl;
   std::cout << "load_only: " << props.GetProperty("load_only", "false") << std::endl;
   std::cout << "skip_load: " << props.GetProperty("skip_load", "false") << std::endl;
+  std::cout << "send_pause_after_run: "
+            << props.GetProperty("send_pause_after_run", "false")
+            << std::endl;
   std::cout << "send_stop_on_exit: " << props.GetProperty("send_stop_on_exit", "true") << std::endl;
   std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
   std::cout << "phase_pause_seconds: " << phase_pause_seconds << std::endl;
@@ -245,6 +248,8 @@ int main(const int argc, const char *argv[]) {
   vector<shared_ptr<Histogram>> hists;
   vector<shared_ptr<atomic<int>>> qps_records;
   const bool skip_load = ParseBoolProperty(props, "skip_load", false);
+  const bool send_pause_after_run =
+      ParseBoolProperty(props, "send_pause_after_run", false);
   const bool send_stop_on_exit = ParseBoolProperty(props, "send_stop_on_exit", true);
   if (skip_load && ParseBoolProperty(props, "load_only", false)) {
     std::cerr << "skip_load=true is incompatible with load_only=true" << std::endl;
@@ -509,9 +514,22 @@ int main(const int argc, const char *argv[]) {
   }
 
   // Send Special Command after exporting YCSB latency statistics. Some storage
-  // backends may need extra teardown handling inside STOP, and the benchmark
-  // result should already be durable before that backend-specific path runs.
+  // backends export server-side phase snapshots from PAUSE. Keep this separate
+  // from STOP so run-only harnesses can collect read-path diagnostics without
+  // also shutting the server down.
   int final_rc = 0;
+  if (send_pause_after_run) {
+    const int pause_rc = db->Special("PAUSE");
+    if (pause_rc != ycsbc::DB::kOK) {
+      std::cerr << "Special Command: PAUSE after run failed, rc=" << pause_rc
+                << std::endl;
+      final_rc = EXIT_FAILURE;
+    }
+  }
+
+  // Some storage backends may need extra teardown handling inside STOP, and the
+  // benchmark result should already be durable before that backend-specific path
+  // runs.
   if (send_stop_on_exit) {
     const int stop_rc = db->Special("STOP");
     if (stop_rc != ycsbc::DB::kOK) {
@@ -688,6 +706,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("send_stop_on_exit", argv[argindex]);
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-send_pause_after_run") == 0 ||
+             strcmp(argv[argindex], "-pause_after_run") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("send_pause_after_run", argv[argindex]);
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-histogram_export_file") == 0 ||
              strcmp(argv[argindex], "-histogram_exportfile") == 0)
     {
@@ -833,6 +863,7 @@ void UsageMessage(const char *command) {
   cout << "  -load_seconds: load records for n seconds when n > 0" << endl;
   cout << "  -load_only: true or false; skip transaction run stage when true" << endl;
   cout << "  -skip_load: true or false; skip the load stage and run transactions against an existing DB" << endl;
+  cout << "  -send_pause_after_run: true or false; send backend PAUSE after run before optional STOP" << endl;
   cout << "  -send_stop_on_exit: true or false; send backend STOP before exiting (default: true)" << endl;
   cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
   cout << "  -phase_pause_seconds: wait n seconds between load and run stages (default: 10)" << endl;

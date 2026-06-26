@@ -322,6 +322,11 @@ int RocksDBClientBrpc::Special(const std::string &command) {
     request.set_type(test::PAUSE);
   } else if (command == "STOP") {
     request.set_type(test::STOP);
+  } else if (command == "WARMUP_REPLICAS") {
+    request.set_type(test::RECOVER);
+    if (attach_replica_addresses_) {
+      AttachReplicaAddresses(&request);
+    }
   } else {
     std::cerr << "Unsupported special command: " << command << std::endl;
     return 1;
