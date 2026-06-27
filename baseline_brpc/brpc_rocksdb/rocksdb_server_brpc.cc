@@ -24,6 +24,8 @@
 #include <rocksdb/db.h>
 #include <rocksdb/slice.h>
 #include <rocksdb/options.h>
+#include <rocksdb/cache.h>
+#include <rocksdb/table.h>
 
 #ifdef BRPC_ROCKSDB_ENABLE_BLOBFS
 #include "blobfs_rocksdb/rocksdb_blobfs_env.h"
@@ -52,8 +54,15 @@ DEFINE_string(blobfs_spdk_json, "",
 DEFINE_string(blobfs_bdev, "",
               "BlobFS bdev name used when storage_backend=blobfs_rep_bdev; "
               "use a split child bdev such as ReplicatedBdev0p0");
-DEFINE_uint64(blobfs_cache_size_mb, 4096,
+DEFINE_uint64(blobfs_cache_size_mb, 512,
               "BlobFS cache size in MiB when storage_backend=blobfs_rep_bdev");
+DEFINE_bool(blobfs_sst_read_storage_probe, true,
+            "When storage_backend=blobfs_rep_bdev, keep BlobFS cache return "
+            "semantics for RocksDB SST reads but force and wait for one "
+            "backing blob read on each BlobFS cache hit.");
+DEFINE_uint64(rocksdb_block_cache_size_mb, 1,
+              "RocksDB block cache size in MiB. Set to 0 to disable the "
+              "block cache explicitly.");
 DEFINE_string(blobfs_monitor_bdev, "ReplicatedBdev0",
               "Replicated bdev monitor name for BlobFS storage backend");
 DEFINE_bool(blobfs_env_latency_monitor, true,
@@ -266,6 +275,19 @@ private:
     options.use_direct_io_for_flush_and_compaction = true;
     options.use_direct_reads = true;
 
+    rocksdb::BlockBasedTableOptions table_options;
+    if (FLAGS_rocksdb_block_cache_size_mb == 0) {
+      table_options.no_block_cache = true;
+      table_options.block_cache.reset();
+    } else {
+      const uint64_t cache_size_bytes =
+          FLAGS_rocksdb_block_cache_size_mb * 1024ULL * 1024ULL;
+      table_options.block_cache =
+          rocksdb::NewLRUCache(static_cast<size_t>(cache_size_bytes));
+    }
+    options.table_factory.reset(
+        rocksdb::NewBlockBasedTableFactory(table_options));
+
     if (FLAGS_storage_backend == "plain" || FLAGS_storage_backend == "ext4") {
       return options;
     }
@@ -283,6 +305,8 @@ private:
       config.spdk_json_config = FLAGS_blobfs_spdk_json;
       config.blobfs_bdev_name = FLAGS_blobfs_bdev;
       config.cache_size_mb = FLAGS_blobfs_cache_size_mb;
+      config.enable_sst_read_storage_probe =
+          FLAGS_blobfs_sst_read_storage_probe;
       config.monitor_bdev_name = FLAGS_blobfs_monitor_bdev;
       config.enable_env_latency_monitor = FLAGS_blobfs_env_latency_monitor;
       blobfs_env_.reset(new blobfs_rocksdb::BlobfsEnvHandle(config));

@@ -8,11 +8,15 @@
 #include <memory>
 #include <stdexcept>
 
+#include <rocksdb/cache.h>
+#include <rocksdb/table.h>
+
 namespace {
 
 constexpr const char* kDefaultBlobfsRocksDbPath =
     "/tmp/nofdb_blobfs_rocksdb_data";
-constexpr const char* kDefaultBlobfsCacheSizeMb = "4096";
+constexpr const char* kDefaultBlobfsCacheSizeMb = "512";
+constexpr std::uint64_t kDefaultRocksDbBlockCacheSizeMb = 1;
 
 bool HasProperty(const utils::Properties& props, const std::string& key) {
   return props.properties().find(key) != props.properties().end();
@@ -158,6 +162,19 @@ rocksdb::Options BuildOptions(const utils::Properties& props) {
   options.use_fsync =
       GetBool(props, "rocksdb_use_fsync", GetBool(props, "use_fsync", false));
 
+  const std::uint64_t block_cache_size_mb = GetUint64(
+      props, "rocksdb_block_cache_size_mb", kDefaultRocksDbBlockCacheSizeMb);
+  rocksdb::BlockBasedTableOptions table_options;
+  if (block_cache_size_mb == 0) {
+    table_options.no_block_cache = true;
+    table_options.block_cache.reset();
+  } else {
+    table_options.block_cache = rocksdb::NewLRUCache(
+        static_cast<size_t>(block_cache_size_mb * 1024ULL * 1024ULL));
+  }
+  options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(table_options));
+
   ApplyOptionalUint64(props, "rocksdb_bytes_per_sync",
                       &options.bytes_per_sync);
   ApplyOptionalUint64(props, "rocksdb_wal_bytes_per_sync",
@@ -256,6 +273,8 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
   config.cache_size_mb =
       GetUint64(props, "rocksdb_blobfs_cache_size_mb",
                 std::stoull(kDefaultBlobfsCacheSizeMb));
+  config.enable_sst_read_storage_probe =
+      GetBool(props, "rocksdb_blobfs_sst_read_storage_probe", true);
   config.monitor_bdev_name = props.GetProperty("rocksdb_blobfs_monitor_bdev");
   config.enable_env_latency_monitor =
       GetBool(props, "rocksdb_blobfs_env_latency_monitor", true);

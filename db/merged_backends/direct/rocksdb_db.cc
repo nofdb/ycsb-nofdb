@@ -8,11 +8,15 @@
 #include <memory>
 #include <stdexcept>
 
+#include <rocksdb/cache.h>
+#include <rocksdb/table.h>
+
 #include "rocksdb_env_monitor/instrumented_env.h"
 
 namespace {
 
 constexpr const char *kDefaultRocksDbPath = "/mnt/nvme1/rocksdb_data";
+constexpr uint64_t kDefaultRocksDbBlockCacheSizeMb = 1;
 
 bool HasProperty(const utils::Properties &props, const std::string &key) {
   return props.properties().find(key) != props.properties().end();
@@ -155,6 +159,18 @@ rocksdb::Options BuildOptions(const utils::Properties &props) {
               GetBool(props, "use_direct_reads", false));
   options.use_fsync =
       GetBool(props, "rocksdb_use_fsync", GetBool(props, "use_fsync", false));
+
+  const uint64_t block_cache_size_mb = GetUint64(
+      props, "rocksdb_block_cache_size_mb", kDefaultRocksDbBlockCacheSizeMb);
+  rocksdb::BlockBasedTableOptions table_options;
+  if (block_cache_size_mb == 0) {
+    table_options.no_block_cache = true;
+    table_options.block_cache.reset();
+  } else {
+    table_options.block_cache = rocksdb::NewLRUCache(
+        static_cast<size_t>(block_cache_size_mb * 1024ULL * 1024ULL));
+  }
+  options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_options));
 
   ApplyOptionalUint64(props, "rocksdb_bytes_per_sync",
                       &options.bytes_per_sync);
