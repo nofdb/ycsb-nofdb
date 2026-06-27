@@ -707,10 +707,26 @@ void WriteReadSummary(std::ostream& out, const utils::Properties& props,
       << stats.read_kv_cache_put_update_hit << '\n';
   out << "# ReadKVCache put update miss noop:\t"
       << stats.read_kv_cache_put_update_miss_noop << '\n';
+  out << "# ReadKVCache recent-write insert:\t"
+      << stats.read_kv_cache_recent_write_insert << '\n';
+  out << "# ReadKVCache recent-write hit:\t"
+      << stats.read_kv_cache_recent_write_hit << '\n';
+  out << "# ReadKVCache recent-write promote:\t"
+      << stats.read_kv_cache_recent_write_promote << '\n';
+  out << "# ReadKVCache put stale ignored:\t"
+      << stats.read_kv_cache_put_stale_ignored << '\n';
   out << "# ReadKVCache invalidate:\t"
       << stats.read_kv_cache_invalidate << '\n';
   out << "# ReadKVCache evict:\t" << stats.read_kv_cache_evict << '\n';
+  out << "# ReadKVCache read-partition evict:\t"
+      << stats.read_kv_cache_read_partition_evict << '\n';
+  out << "# ReadKVCache recent-write-partition evict:\t"
+      << stats.read_kv_cache_recent_write_partition_evict << '\n';
   out << "# ReadKVCache entries:\t" << stats.read_kv_cache_entries << '\n';
+  out << "# ReadKVCache read-partition entries:\t"
+      << stats.read_kv_cache_read_partition_entries << '\n';
+  out << "# ReadKVCache recent-write-partition entries:\t"
+      << stats.read_kv_cache_recent_write_partition_entries << '\n';
   WriteForegroundReadLatencyStats(out, stats);
   out << hist.ToString() << '\n';
 }
@@ -766,10 +782,26 @@ void WriteRunSummary(std::ostream& out, const utils::Properties& props,
       << stats.read_kv_cache_put_update_hit << '\n';
   out << "# ReadKVCache put update miss noop:\t"
       << stats.read_kv_cache_put_update_miss_noop << '\n';
+  out << "# ReadKVCache recent-write insert:\t"
+      << stats.read_kv_cache_recent_write_insert << '\n';
+  out << "# ReadKVCache recent-write hit:\t"
+      << stats.read_kv_cache_recent_write_hit << '\n';
+  out << "# ReadKVCache recent-write promote:\t"
+      << stats.read_kv_cache_recent_write_promote << '\n';
+  out << "# ReadKVCache put stale ignored:\t"
+      << stats.read_kv_cache_put_stale_ignored << '\n';
   out << "# ReadKVCache invalidate:\t"
       << stats.read_kv_cache_invalidate << '\n';
   out << "# ReadKVCache evict:\t" << stats.read_kv_cache_evict << '\n';
+  out << "# ReadKVCache read-partition evict:\t"
+      << stats.read_kv_cache_read_partition_evict << '\n';
+  out << "# ReadKVCache recent-write-partition evict:\t"
+      << stats.read_kv_cache_recent_write_partition_evict << '\n';
   out << "# ReadKVCache entries:\t" << stats.read_kv_cache_entries << '\n';
+  out << "# ReadKVCache read-partition entries:\t"
+      << stats.read_kv_cache_read_partition_entries << '\n';
+  out << "# ReadKVCache recent-write-partition entries:\t"
+      << stats.read_kv_cache_recent_write_partition_entries << '\n';
   WriteForegroundReadLatencyStats(out, stats);
   out << "# Run read latency histogram:\n";
   out << read_hist.ToString() << '\n';

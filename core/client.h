@@ -220,10 +220,15 @@ inline int Client::TransactionInsert(size_t thread_id) {
   return db_.Insert(table, key, values);
 #else
   const std::string &table = workload_->NextTable();
-  const std::string &key = workload_->NextSequenceKey();
+  uint64_t key_num = 0;
+  const std::string &key = workload_->NextTransactionInsertKey(&key_num);
   std::vector<DB::KVPair> values;
   workload_->BuildValues(values);
-  return db_.Insert(table, key, values);
+  int status = db_.Insert(table, key, values);
+  if (status == DB::kOK) {
+    workload_->AcknowledgeTransactionInsert(key_num);
+  }
+  return status;
 #endif
 } 
 

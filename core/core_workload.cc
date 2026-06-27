@@ -138,6 +138,9 @@ void CoreWorkload::Init(const utils::Properties &p) {
   }
   
   insert_key_sequence_.Set(record_count_);
+  transaction_insert_key_sequence_.Set(record_count_);
+  next_visible_insert_key_ = record_count_;
+  pending_insert_acks_.clear();
   
   if (request_dist == "uniform") {
     key_chooser_ = new UniformGenerator(0, record_count_ - 1);

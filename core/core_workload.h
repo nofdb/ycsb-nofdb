@@ -11,6 +11,8 @@
 
 #include <vector>
 #include <string>
+#include <set>
+#include <mutex>
 #include "db.h"
 #include "properties.h"
 #include "generator.h"
@@ -154,6 +156,8 @@ class CoreWorkload {
   virtual std::string NextTable() { return table_name_; }
   virtual std::string NextSequenceKey(); /// Used for loading data
   virtual std::string NextTransactionKey(); /// Used for transactions
+  virtual std::string NextTransactionInsertKey(uint64_t *key_num);
+  virtual void AcknowledgeTransactionInsert(uint64_t key_num);
   virtual Operation NextOperation() { return op_chooser_.Next(); }
   virtual std::string NextFieldName();
   virtual size_t NextScanLength() { return scan_len_chooser_->Next(); }
@@ -165,6 +169,7 @@ class CoreWorkload {
       field_count_(0), read_all_fields_(false), write_all_fields_(false),
       field_len_generator_(NULL), key_generator_(NULL), key_chooser_(NULL),
       field_chooser_(NULL), scan_len_chooser_(NULL), insert_key_sequence_(3),
+      transaction_insert_key_sequence_(0), next_visible_insert_key_(0),
       ordered_inserts_(true), record_count_(0) {
   }
   
@@ -191,6 +196,10 @@ class CoreWorkload {
   Generator<uint64_t> *field_chooser_;
   Generator<uint64_t> *scan_len_chooser_;
   CounterGenerator insert_key_sequence_;
+  CounterGenerator transaction_insert_key_sequence_;
+  std::mutex insert_ack_mutex_;
+  std::set<uint64_t> pending_insert_acks_;
+  uint64_t next_visible_insert_key_;
   bool ordered_inserts_;
   size_t record_count_;
   int zero_padding_;
@@ -207,6 +216,26 @@ inline std::string CoreWorkload::NextTransactionKey() {
     key_num = key_chooser_->Next();
   } while (key_num > insert_key_sequence_.Last());
   return BuildKeyName(key_num);
+}
+
+inline std::string CoreWorkload::NextTransactionInsertKey(uint64_t *key_num) {
+  uint64_t next_key_num = transaction_insert_key_sequence_.Next();
+  if (key_num != NULL) {
+    *key_num = next_key_num;
+  }
+  return BuildKeyName(next_key_num);
+}
+
+inline void CoreWorkload::AcknowledgeTransactionInsert(uint64_t key_num) {
+  std::lock_guard<std::mutex> lock(insert_ack_mutex_);
+  if (key_num < next_visible_insert_key_) {
+    return;
+  }
+  pending_insert_acks_.insert(key_num);
+  while (pending_insert_acks_.erase(next_visible_insert_key_) > 0) {
+    ++next_visible_insert_key_;
+  }
+  insert_key_sequence_.Set(next_visible_insert_key_);
 }
 
 inline std::string CoreWorkload::BuildKeyName(uint64_t key_num) {
