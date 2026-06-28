@@ -61,6 +61,7 @@ class TwitterTraceWorkload : public CoreWorkload
   int field_count_;
   size_t record_count_;
   size_t operation_count_;
+  size_t value_size_fallback_ = 1;
 
   size_t thread_count_;
 

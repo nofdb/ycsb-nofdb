@@ -247,6 +247,8 @@ Request* TwitterTraceReader::GetCurrentByThread(size_t thread_id)
 
   // local index
   size_t current_index = (thread_local_index_[thread_id].load(std::memory_order_relaxed));
+  if (current_index == 0)
+    return nullptr;
   size_t target_request_index = (current_index - 1) * thread_count_ + thread_id;
 
   // check if is valid

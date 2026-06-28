@@ -607,6 +607,10 @@ int FullNoFDB::WaitNativeTicket(
   if (status.ok() && value != nullptr) {
     *value = ticket->value();
   }
+  if (!status.ok() && fail_fast_) {
+    std::cerr << "NoFDB full backend native RPC failed: "
+              << status.ToString() << std::endl;
+  }
   int code = StatusToYcsbCode(status);
   while (!ticket->reapable()) {
     ctx->native_client->Poll(0);
@@ -633,6 +637,10 @@ int FullNoFDB::NativePut(FullNoFDBThreadContext* ctx, const std::string& key,
       ROCKSDB_NAMESPACE::Slice(key), ROCKSDB_NAMESPACE::Slice(value), &ticket,
       trace_id);
   if (!status.ok()) {
+    if (fail_fast_) {
+      std::cerr << "NoFDB full backend submit put failed: "
+                << status.ToString() << std::endl;
+    }
     return StatusToYcsbCode(status);
   }
   return WaitNativeTicket(ctx, ticket, nullptr, timing);
@@ -655,6 +663,10 @@ int FullNoFDB::NativeGet(FullNoFDBThreadContext* ctx, const std::string& key,
       ctx->native_client->SubmitGet(ROCKSDB_NAMESPACE::Slice(key), &ticket,
                                     trace_id);
   if (!status.ok()) {
+    if (fail_fast_) {
+      std::cerr << "NoFDB full backend submit get failed: "
+                << status.ToString() << std::endl;
+    }
     return StatusToYcsbCode(status);
   }
   return WaitNativeTicket(ctx, ticket, value, timing);
@@ -677,6 +689,10 @@ int FullNoFDB::NativeDelete(FullNoFDBThreadContext* ctx,
       ctx->native_client->SubmitDelete(ROCKSDB_NAMESPACE::Slice(key), &ticket,
                                        trace_id);
   if (!status.ok()) {
+    if (fail_fast_) {
+      std::cerr << "NoFDB full backend submit delete failed: "
+                << status.ToString() << std::endl;
+    }
     return StatusToYcsbCode(status);
   }
   return WaitNativeTicket(ctx, ticket, nullptr, timing);

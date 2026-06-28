@@ -41,6 +41,10 @@ void TwitterTraceWorkload::Init(const utils::Properties &p)
   // fieldcount = 1
   field_count_ = std::stoi(p.GetProperty(FIELD_COUNT_PROPERTY,
                                          FIELD_COUNT_DEFAULT));
+  value_size_fallback_ = std::stoul(p.GetProperty("fieldlength", "1"));
+  if (value_size_fallback_ == 0) {
+    value_size_fallback_ = 1;
+  }
   // get record, operation count from TwitterTraceReader
   this->record_count_ = std::stoul(p.GetProperty(RECORD_COUNT_PROPERTY));
   this->operation_count_ = std::stoul(p.GetProperty(OPERATION_COUNT_PROPERTY));
@@ -60,6 +64,9 @@ void TwitterTraceWorkload::BuildValues(std::vector<ycsbc::DB::KVPair> &values, s
     pair.first.append("field").append(std::to_string(i));
     // 在这里根据 MaxValueSize 长度生成一个随机字符串
     size_t max_value_size = this->twitter_trace_reader_->GetCurrentValueSizeByThread(thread_id);
+    if (max_value_size == 0) {
+      max_value_size = value_size_fallback_;
+    }
     pair.second.append(max_value_size, utils::RandomPrintChar());
     values.push_back(pair);
   }
@@ -70,6 +77,9 @@ void TwitterTraceWorkload::BuildUpdate(std::vector<ycsbc::DB::KVPair> &update, s
   pair.first.append(NextFieldName());
   // 在这里根据 ValueSize 长度生成一个随机字符串
   size_t value_size = this->twitter_trace_reader_->GetCurrentValueSizeByThread(thread_id);
+  if (value_size == 0) {
+    value_size = value_size_fallback_;
+  }
   pair.second.append(value_size, utils::RandomPrintChar());
   update.push_back(pair);
 }
@@ -94,21 +104,21 @@ inline Operation TwitterTraceWorkload::NextOperation(size_t thread_id)
     case module::TwitterTraceOperation::GET:
     case module::TwitterTraceOperation::GETS:
       return Operation::READ;
+    case module::TwitterTraceOperation::ADD:
     case module::TwitterTraceOperation::SET:
     case module::TwitterTraceOperation::REPLACE:
+    case module::TwitterTraceOperation::CAS:
+    case module::TwitterTraceOperation::APPEND:
+    case module::TwitterTraceOperation::PREPEND:
+    case module::TwitterTraceOperation::INCR:
+    case module::TwitterTraceOperation::DECR:
+    case module::TwitterTraceOperation::DELETE:
       return Operation::UPDATE;
-    case module::TwitterTraceOperation::ADD:
-      return Operation::INSERT;
     // 这里暂时不支持 scan
     // case module::TwitterTraceOperation::GETS:
     //   return Operation::SCAN;
-    case module::TwitterTraceOperation::INCR:
-    case module::TwitterTraceOperation::DECR:
-      return Operation::READMODIFYWRITE;
-    case module::TwitterTraceOperation::DELETE:
-      return Operation::UPDATE;
     default:
-      return Operation::READ;
+      throw utils::Exception("Unsupported Twitter trace operation");
   }
 }
 
