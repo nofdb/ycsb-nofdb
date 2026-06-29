@@ -97,6 +97,7 @@ void UsageMessage(const char* command) {
             << "  -nofdb_force_fresh true|false\n"
             << "  -nofdb_owner_core_ids comma-separated-cores\n"
             << "  -nofdb_require_owner_affinity true|false\n"
+            << "  -eval09_batch_manifest path\n"
             << "  -exportfile path\n"
             << "  -nofdb_ioengine_export path\n"
             << "  -quiet true|false\n";
@@ -233,6 +234,9 @@ std::string ParseCommandLine(int argc, const char* argv[],
                          RequireValue(argc, argv, &argindex));
     } else if (arg == "-nofdb_require_owner_affinity") {
       props->SetProperty("nofdb_require_owner_affinity",
+                         RequireValue(argc, argv, &argindex));
+    } else if (arg == "-eval09_batch_manifest") {
+      props->SetProperty("eval09_batch_manifest",
                          RequireValue(argc, argv, &argindex));
     } else if (arg == "-rocksdb_path" || arg == "-db_path") {
       props->SetProperty(arg == "-db_path" ? "db_path" : "rocksdb_path",
@@ -1061,6 +1065,299 @@ bool HasUnsupportedScanWorkload(const utils::Properties& props) {
   return scan > 0.0;
 }
 
+struct Eval09BatchPhase {
+  std::string workload;
+  std::string phase;
+  std::string profile;
+  std::string export_file;
+  std::string ioengine_file;
+};
+
+std::vector<std::string> SplitTabLine(const std::string& line) {
+  std::vector<std::string> fields;
+  std::stringstream ss(line);
+  std::string field;
+  while (std::getline(ss, field, '\t')) {
+    fields.push_back(field);
+  }
+  return fields;
+}
+
+std::vector<Eval09BatchPhase> LoadEval09BatchManifest(
+    const std::string& path) {
+  std::ifstream input(path);
+  if (!input) {
+    throw std::runtime_error("Cannot open Eval09 batch manifest: " + path);
+  }
+  std::vector<Eval09BatchPhase> phases;
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty() || line[0] == '#') {
+      continue;
+    }
+    std::vector<std::string> fields = SplitTabLine(line);
+    if (fields.size() != 5) {
+      throw std::runtime_error("Invalid Eval09 batch manifest line: " + line);
+    }
+    Eval09BatchPhase phase;
+    phase.workload = fields[0];
+    phase.phase = fields[1];
+    phase.profile = fields[2];
+    phase.export_file = fields[3];
+    phase.ioengine_file = fields[4];
+    phases.push_back(std::move(phase));
+  }
+  if (phases.empty()) {
+    throw std::runtime_error("Eval09 batch manifest is empty: " + path);
+  }
+  return phases;
+}
+
+utils::Properties LoadPhaseProperties(const utils::Properties& base,
+                                      const std::string& profile_path) {
+  utils::Properties props = base;
+  std::ifstream input(profile_path);
+  if (!input) {
+    throw std::runtime_error("Cannot open phase profile: " + profile_path);
+  }
+  try {
+    props.Load(input);
+  } catch (const std::string& message) {
+    throw std::runtime_error(message);
+  }
+  input.close();
+  return props;
+}
+
+std::unique_ptr<ycsbc::CoreWorkload> NewWorkload(
+    const utils::Properties& props, int num_threads, bool* twitter_trace) {
+  const bool is_twitter = TwitterTraceMode(props);
+  if (twitter_trace != nullptr) {
+    *twitter_trace = is_twitter;
+  }
+  std::unique_ptr<ycsbc::CoreWorkload> workload;
+  if (is_twitter) {
+    workload.reset(
+        new ycsbc::TwitterTraceWorkload(static_cast<size_t>(num_threads)));
+  } else {
+    workload.reset(new ycsbc::CoreWorkload());
+  }
+  workload->Init(props);
+  return workload;
+}
+
+void OpenOutputFile(const std::string& path,
+                    std::unique_ptr<std::ofstream>* file_out,
+                    std::ostream** out) {
+  file_out->reset(new std::ofstream(path));
+  if (!**file_out) {
+    throw std::runtime_error("Cannot open export file: " + path);
+  }
+  *out = file_out->get();
+}
+
+size_t RunEval09LoadPhase(ycsbc::LocalOwnerNoFDB* db,
+                          const utils::Properties& props,
+                          const std::string& file_name, int num_threads,
+                          size_t iodepth,
+                          const std::string& export_file,
+                          const std::string& ioengine_file) {
+  bool twitter_trace = false;
+  std::unique_ptr<ycsbc::CoreWorkload> workload_storage =
+      NewWorkload(props, num_threads, &twitter_trace);
+  ycsbc::CoreWorkload* workload = workload_storage.get();
+  const size_t record_count =
+      twitter_trace
+          ? TwitterWorkload(workload)->GetRecordCount()
+          : std::stoull(
+                props.GetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY));
+  const size_t load_seconds =
+      std::stoull(props.GetProperty("load_seconds", "0"));
+  const bool use_deadline = load_seconds > 0;
+  const auto deadline = Clock::now() + std::chrono::seconds(load_seconds);
+  const uint64_t field_length =
+      std::stoull(props.GetProperty("fieldlength",
+                                    ycsbc::CoreWorkload::FIELD_LENGTH_DEFAULT));
+  const uint64_t field_count =
+      std::stoull(props.GetProperty("fieldcount",
+                                    ycsbc::CoreWorkload::FIELD_COUNT_DEFAULT));
+
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  db->GetIOEngineBreakdownStatsForExport(true);
+#endif
+
+  std::vector<std::future<size_t>> futures;
+  std::vector<std::shared_ptr<Histogram>> hists;
+  futures.reserve(num_threads);
+  hists.reserve(num_threads);
+  utils::Timer timer;
+  size_t completed = 0;
+  for (int i = 0; i < num_threads; ++i) {
+    auto hist = std::make_shared<Histogram>();
+    hist->Clear();
+    hists.push_back(hist);
+    const size_t per_thread_ops =
+        record_count / num_threads +
+        (static_cast<size_t>(i) < record_count % num_threads ? 1 : 0);
+    futures.emplace_back(std::async(
+        std::launch::async, DelegateAsyncLoad, db, workload, per_thread_ops,
+        deadline, use_deadline, iodepth, hist, static_cast<size_t>(i),
+        twitter_trace));
+  }
+  bool failed = false;
+  std::string error;
+  for (auto& future : futures) {
+    try {
+      completed += future.get();
+    } catch (const std::exception& e) {
+      failed = true;
+      if (error.empty()) {
+        error = e.what();
+      }
+    }
+  }
+  if (failed) {
+    throw std::runtime_error(error);
+  }
+  const double duration_ms = timer.GetDurationMs();
+  for (size_t i = 1; i < hists.size(); ++i) {
+    hists[0]->Merge(*hists[i]);
+  }
+
+  std::unique_ptr<std::ofstream> file_out;
+  std::ostream* out = &std::cout;
+  OpenOutputFile(export_file, &file_out, &out);
+  WriteSummary(*out, props, file_name, num_threads, completed, duration_ms,
+               *hists[0], load_seconds, iodepth);
+  out->flush();
+  file_out->close();
+
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  WriteIOEngineBreakdownCSV(
+      ioengine_file, "load", duration_ms / 1000.0, completed,
+      completed * field_length * field_count,
+      db->GetIOEngineBreakdownStatsForExport(true), false);
+#endif
+  return completed;
+}
+
+void RunEval09RunPhase(ycsbc::LocalOwnerNoFDB* db,
+                       const utils::Properties& input_props,
+                       const std::string& file_name, int num_threads,
+                       size_t iodepth, size_t loaded_records,
+                       const std::string& export_file,
+                       const std::string& ioengine_file) {
+  utils::Properties props = input_props;
+  props.SetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY,
+                    std::to_string(loaded_records));
+  if (HasUnsupportedScanWorkload(props)) {
+    throw std::runtime_error("ycsb_nofdb_local_owner does not support SCAN");
+  }
+  bool twitter_trace = false;
+  std::unique_ptr<ycsbc::CoreWorkload> workload_storage =
+      NewWorkload(props, num_threads, &twitter_trace);
+  ycsbc::CoreWorkload* workload = workload_storage.get();
+  if (twitter_trace) {
+    TwitterWorkload(workload)->ResetIterator();
+  }
+  const size_t operation_count =
+      twitter_trace
+          ? TwitterWorkload(workload)->GetOperationCount()
+          : std::stoull(
+                props.GetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY,
+                                  std::to_string(loaded_records)));
+  const size_t runtime_seconds =
+      std::stoull(props.GetProperty("runtime_seconds", "0"));
+  const bool use_deadline = runtime_seconds > 0;
+  const auto deadline = Clock::now() + std::chrono::seconds(runtime_seconds);
+  const uint64_t field_length =
+      std::stoull(props.GetProperty("fieldlength",
+                                    ycsbc::CoreWorkload::FIELD_LENGTH_DEFAULT));
+  const uint64_t field_count =
+      std::stoull(props.GetProperty("fieldcount",
+                                    ycsbc::CoreWorkload::FIELD_COUNT_DEFAULT));
+
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  db->GetIOEngineBreakdownStatsForExport(true);
+#endif
+
+  std::vector<std::future<AsyncRunResult>> futures;
+  std::vector<std::shared_ptr<Histogram>> read_hists;
+  std::vector<std::shared_ptr<Histogram>> update_hists;
+  futures.reserve(num_threads);
+  read_hists.reserve(num_threads);
+  update_hists.reserve(num_threads);
+  utils::Timer timer;
+  for (int i = 0; i < num_threads; ++i) {
+    auto read_hist = std::make_shared<Histogram>();
+    read_hist->Clear();
+    read_hists.push_back(read_hist);
+    auto update_hist = std::make_shared<Histogram>();
+    update_hist->Clear();
+    update_hists.push_back(update_hist);
+    const size_t per_thread_ops =
+        operation_count / num_threads +
+        (static_cast<size_t>(i) < operation_count % num_threads ? 1 : 0);
+    futures.emplace_back(std::async(
+        std::launch::async, DelegateAsyncRun, db, workload, per_thread_ops,
+        deadline, use_deadline, iodepth, read_hist, update_hist,
+        static_cast<size_t>(i), twitter_trace));
+  }
+
+  AsyncRunResult result;
+  bool failed = false;
+  std::string error;
+  for (auto& future : futures) {
+    try {
+      AsyncRunResult partial = future.get();
+      result.completed += partial.completed;
+      result.reads += partial.reads;
+      result.updates += partial.updates;
+      result.inserts += partial.inserts;
+      result.read_modify_writes += partial.read_modify_writes;
+      result.read_notfound += partial.read_notfound;
+    } catch (const std::exception& e) {
+      failed = true;
+      if (error.empty()) {
+        error = e.what();
+      }
+    }
+  }
+  if (failed) {
+    throw std::runtime_error(error);
+  }
+  const double duration_ms = timer.GetDurationMs();
+  for (size_t i = 1; i < read_hists.size(); ++i) {
+    read_hists[0]->Merge(*read_hists[i]);
+    update_hists[0]->Merge(*update_hists[i]);
+  }
+
+  std::unique_ptr<std::ofstream> file_out;
+  std::ostream* out = &std::cout;
+  OpenOutputFile(export_file, &file_out, &out);
+  if (result.updates + result.inserts + result.read_modify_writes == 0) {
+    AsyncReadResult read_result;
+    read_result.completed = result.reads;
+    read_result.notfound = result.read_notfound;
+    WriteReadSummary(*out, props, file_name, num_threads, read_result,
+                     duration_ms, *read_hists[0], runtime_seconds, iodepth,
+                     db->GetReadStats());
+  } else {
+    WriteRunSummary(*out, props, file_name, num_threads, result, duration_ms,
+                    *read_hists[0], *update_hists[0], runtime_seconds,
+                    iodepth, db->GetReadStats());
+  }
+  out->flush();
+  file_out->close();
+
+#ifdef NOFDB_IO_ENGINE_BREAKDOWN_STATS
+  WriteIOEngineBreakdownCSV(
+      ioengine_file, "run", duration_ms / 1000.0, result.completed,
+      result.completed * field_length * field_count,
+      db->GetIOEngineBreakdownStatsForExport(true), false);
+#endif
+}
+
 }  // namespace
 
 int main(int argc, const char* argv[]) {
@@ -1176,6 +1473,72 @@ int main(int argc, const char* argv[]) {
     std::cout << "nofdb_routing_mode: " << db.RoutingModeName() << '\n'
               << "nofdb_route_hash: " << db.RouteHashName() << '\n'
               << "nofdb_owner_count: " << db.OwnerCount() << std::endl;
+  }
+
+  const std::string eval09_batch_manifest =
+      props.GetProperty("eval09_batch_manifest", "");
+  if (!eval09_batch_manifest.empty()) {
+    try {
+      const std::vector<Eval09BatchPhase> phases =
+          LoadEval09BatchManifest(eval09_batch_manifest);
+      size_t loaded_records = 0;
+      for (const Eval09BatchPhase& phase : phases) {
+        utils::Properties phase_props = LoadPhaseProperties(props, phase.profile);
+        phase_props.SetProperty("nofdb_routing_mode", db.RoutingModeName());
+        phase_props.SetProperty("nofdb_route_hash", db.RouteHashName());
+        phase_props.SetProperty("nofdb_owner_count",
+                                std::to_string(db.OwnerCount()));
+        phase_props.SetProperty("nofdb_owner_core_ids",
+                                JoinCoreIds(db.OwnerCoreIds()));
+        if (phase.phase == "load") {
+          loaded_records =
+              RunEval09LoadPhase(&db, phase_props, phase.profile, num_threads,
+                                  iodepth, phase.export_file,
+                                  phase.ioengine_file);
+        } else if (phase.phase == "run") {
+          if (loaded_records == 0) {
+            throw std::runtime_error(
+                "Eval09 batch run phase appears before successful load");
+          }
+          RunEval09RunPhase(&db, phase_props, phase.profile, num_threads,
+                            iodepth, loaded_records, phase.export_file,
+                            phase.ioengine_file);
+        } else {
+          throw std::runtime_error("unknown Eval09 batch phase: " +
+                                   phase.phase);
+        }
+      }
+    } catch (const std::exception& e) {
+      std::cerr << e.what() << std::endl;
+      return EXIT_FAILURE;
+    }
+#ifdef NOFDB_LOCAL_PROCESS_PROFILE
+    const auto write_stats = db.GetWriteByteStatsForExport();
+    std::cerr << "Client Write Bytes: " << write_stats.client_write_bytes
+              << std::endl;
+    std::cerr << "Wal Write Bytes: " << write_stats.wal_write_bytes
+              << std::endl;
+    std::cerr << "Flush Write Bytes: " << write_stats.flush_write_bytes
+              << std::endl;
+    std::cerr << "Compaction Write Bytes: "
+              << write_stats.compaction_write_bytes << std::endl;
+    std::cerr << "All Disk Write Bytes: " << write_stats.all_disk_write_bytes
+              << std::endl;
+    if (write_stats.client_write_bytes != 0) {
+      std::cerr << "Write Amplification: " << std::setprecision(8)
+                << write_stats.WriteAmplification() << std::endl;
+    } else {
+      std::cerr << "Write Amplification: nullptr" << std::endl;
+    }
+    std::cout.flush();
+    std::cerr.flush();
+    if (EnvBool("YCSB_NOFDB_LOCAL_OWNER_GRACEFUL_EXIT", false)) {
+      return EXIT_SUCCESS;
+    }
+    std::_Exit(EXIT_SUCCESS);
+#else
+    return EXIT_SUCCESS;
+#endif
   }
 
   const uint64_t field_length =
@@ -1361,7 +1724,9 @@ int main(int argc, const char* argv[]) {
       read_hists[0]->Merge(*read_hists[i]);
       update_hists[0]->Merge(*update_hists[i]);
     }
-    if (run_result.updates == 0) {
+    if (run_result.updates + run_result.inserts +
+            run_result.read_modify_writes ==
+        0) {
       AsyncReadResult read_result;
       read_result.completed = run_result.reads;
       read_result.notfound = run_result.read_notfound;
