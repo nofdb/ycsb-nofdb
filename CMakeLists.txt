@@ -118,11 +118,11 @@ option(YCSB_NOFDB_LEGACY_BACKEND
     "Enable legacy monitor-backed NoFDB YCSB backend" ON)
 message(STATUS "*** YCSB_NOFDB_LEGACY_BACKEND: ${YCSB_NOFDB_LEGACY_BACKEND}")
 
-option(YCSB_NOFDB_ASYNC
-    "Build dedicated async queued NoFDB YCSB runner" OFF)
+option(YCSB_NOFDB_LOCAL_OWNER
+    "Build dedicated local-owner NoFDB YCSB runner" OFF)
 option(USE_NOFDB_TAG "Enable direct NoFDB backend sources" ON)
 option(NOFDB_LOCAL_PROCESS_PROFILE
-    "Build NoFDB local-process performance profile for queued YCSB diagnostics" OFF)
+    "Build NoFDB local-process performance profile for local-owner YCSB diagnostics" OFF)
 option(NOFDB_ENABLE_DIAGNOSTICS
     "Enable NoFDB/YCSB diagnostics in local runners" OFF)
 option(NOFDB_IO_ENGINE_BREAKDOWN_STATS
@@ -137,7 +137,7 @@ set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
     "brpc-nofdb source root for NoFDB plugin")
 set(NOFDB_ROCKSDB_BUILD_DIR "${NOFDB_ROOT}/build/deps/rocksdb-nofdb" CACHE PATH
     "Existing rocksdb-nofdb build dir")
-message(STATUS "*** YCSB_NOFDB_ASYNC: ${YCSB_NOFDB_ASYNC}")
+message(STATUS "*** YCSB_NOFDB_LOCAL_OWNER: ${YCSB_NOFDB_LOCAL_OWNER}")
 message(STATUS "*** USE_NOFDB_TAG: ${USE_NOFDB_TAG}")
 message(STATUS "*** NOFDB_LOCAL_PROCESS_PROFILE: ${NOFDB_LOCAL_PROCESS_PROFILE}")
 message(STATUS "*** NOFDB_ENABLE_DIAGNOSTICS: ${NOFDB_ENABLE_DIAGNOSTICS}")
@@ -403,27 +403,27 @@ if(YCSB_USE_GLOG)
     target_link_libraries(ycsb PRIVATE ${YCSB_GLOG_LIB})
 endif()
 
-if(YCSB_NOFDB_ASYNC)
+if(YCSB_NOFDB_LOCAL_OWNER)
     if(NOT USE_NOFDB_TAG)
-        message(FATAL_ERROR "YCSB_NOFDB_ASYNC requires USE_NOFDB_TAG=ON")
+        message(FATAL_ERROR "YCSB_NOFDB_LOCAL_OWNER requires USE_NOFDB_TAG=ON")
     endif()
 
     find_package(OpenSSL REQUIRED)
-    find_library(YCSB_NOFDB_ASYNC_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_NOFDB_ASYNC_GLOG_LIB "glog library for async queued NoFDB")
-    find_library(YCSB_NOFDB_ASYNC_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_NOFDB_ASYNC_GFLAGS_LIB "gflags library for async queued NoFDB")
-    find_library(YCSB_NOFDB_ASYNC_SNAPPY_LIB NAMES snappy HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_NOFDB_ASYNC_SNAPPY_LIB "snappy library for async queued NoFDB")
-    find_library(YCSB_NOFDB_ASYNC_LZ4_LIB NAMES lz4 HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_NOFDB_ASYNC_LZ4_LIB "lz4 library for async queued NoFDB")
-    find_library(YCSB_NOFDB_ASYNC_ZSTD_LIB NAMES zstd HINTS "${NOFDB_DEPS_PREFIX}/lib")
-    ycsb_require_found(YCSB_NOFDB_ASYNC_ZSTD_LIB "zstd library for async queued NoFDB")
-    find_path(YCSB_NOFDB_ASYNC_BRPC_INCLUDE_DIR
+    find_library(YCSB_NOFDB_LOCAL_OWNER_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_LOCAL_OWNER_GLOG_LIB "glog library for local-owner NoFDB")
+    find_library(YCSB_NOFDB_LOCAL_OWNER_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_LOCAL_OWNER_GFLAGS_LIB "gflags library for local-owner NoFDB")
+    find_library(YCSB_NOFDB_LOCAL_OWNER_SNAPPY_LIB NAMES snappy HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_LOCAL_OWNER_SNAPPY_LIB "snappy library for local-owner NoFDB")
+    find_library(YCSB_NOFDB_LOCAL_OWNER_LZ4_LIB NAMES lz4 HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_LOCAL_OWNER_LZ4_LIB "lz4 library for local-owner NoFDB")
+    find_library(YCSB_NOFDB_LOCAL_OWNER_ZSTD_LIB NAMES zstd HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_NOFDB_LOCAL_OWNER_ZSTD_LIB "zstd library for local-owner NoFDB")
+    find_path(YCSB_NOFDB_LOCAL_OWNER_BRPC_INCLUDE_DIR
         NAMES butil/containers/flat_map.h
         HINTS "${NOFDB_DEPS_PREFIX}/include" "${NOFDB_BRPC_ROOT}/src")
-    ycsb_require_found(YCSB_NOFDB_ASYNC_BRPC_INCLUDE_DIR
-        "bRPC/butil headers for async queued NoFDB")
+    ycsb_require_found(YCSB_NOFDB_LOCAL_OWNER_BRPC_INCLUDE_DIR
+        "bRPC/butil headers for local-owner NoFDB")
 
     set(NOFDB_ROCKSDB_IMPORTED_LIB "${NOFDB_ROCKSDB_BUILD_DIR}/librocksdb.a")
     if(EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}")
@@ -456,43 +456,45 @@ if(YCSB_NOFDB_ASYNC)
         set(NOFDB_ROCKSDB_TARGET rocksdb)
     endif()
 
-    add_executable(ycsb_nofdb_async
-        ycsb_nofdb_async.cc
-        db/merged_backends/queued_nofdb/queued_nofdb_db.cc
+    add_executable(ycsb_nofdb_local_owner
+        ycsb_nofdb_local_owner.cc
+        db/merged_backends/local_owner_nofdb/local_owner_nofdb_db.cc
         core/core_workload.cc
+        core/twitter_trace_workload.cc
         core/histogram.cc
+        modules/twitter_trace_reader.cc
     )
-    target_include_directories(ycsb_nofdb_async PRIVATE
+    target_include_directories(ycsb_nofdb_local_owner PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${NOFDB_ROOT}/deps/rocksdb-nofdb/include"
         "${NOFDB_ROOT}/deps/rocksdb-nofdb"
         ${SPDK_INCLUDE_DIRS}
-        "${YCSB_NOFDB_ASYNC_BRPC_INCLUDE_DIR}")
-    target_compile_definitions(ycsb_nofdb_async PRIVATE
-        YCSB_NOFDB_ASYNC
+        "${YCSB_NOFDB_LOCAL_OWNER_BRPC_INCLUDE_DIR}")
+    target_compile_definitions(ycsb_nofdb_local_owner PRIVATE
+        YCSB_NOFDB_LOCAL_OWNER
         USE_NOFDB_TAG
         NOFDB_PLUGIN_ENABLED)
     if(NOFDB_ENABLE_DIAGNOSTICS)
-        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_ENABLE_DIAGNOSTICS)
+        target_compile_definitions(ycsb_nofdb_local_owner PRIVATE NOFDB_ENABLE_DIAGNOSTICS)
     endif()
     if(NOFDB_LOCAL_PROCESS_PROFILE)
-        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_LOCAL_PROCESS_PROFILE)
+        target_compile_definitions(ycsb_nofdb_local_owner PRIVATE NOFDB_LOCAL_PROCESS_PROFILE)
     endif()
     if(NOFDB_IO_ENGINE_BREAKDOWN_STATS)
-        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_IO_ENGINE_BREAKDOWN_STATS)
+        target_compile_definitions(ycsb_nofdb_local_owner PRIVATE NOFDB_IO_ENGINE_BREAKDOWN_STATS)
     endif()
     if(NOFDB_WAL_BUFFERED_NVMEOF_MODE)
-        target_compile_definitions(ycsb_nofdb_async PRIVATE NOFDB_WAL_BUFFERED_NVMEOF_MODE)
+        target_compile_definitions(ycsb_nofdb_local_owner PRIVATE NOFDB_WAL_BUFFERED_NVMEOF_MODE)
     endif()
-    target_link_libraries(ycsb_nofdb_async PRIVATE
+    target_link_libraries(ycsb_nofdb_local_owner PRIVATE
         TBB::tbb
         ${NOFDB_ROCKSDB_TARGET}
         ${SPDK_LIBRARY_DEPENDENCIES}
-        ${YCSB_NOFDB_ASYNC_GLOG_LIB}
-        ${YCSB_NOFDB_ASYNC_GFLAGS_LIB}
-        ${YCSB_NOFDB_ASYNC_SNAPPY_LIB}
-        ${YCSB_NOFDB_ASYNC_LZ4_LIB}
-        ${YCSB_NOFDB_ASYNC_ZSTD_LIB}
+        ${YCSB_NOFDB_LOCAL_OWNER_GLOG_LIB}
+        ${YCSB_NOFDB_LOCAL_OWNER_GFLAGS_LIB}
+        ${YCSB_NOFDB_LOCAL_OWNER_SNAPPY_LIB}
+        ${YCSB_NOFDB_LOCAL_OWNER_LZ4_LIB}
+        ${YCSB_NOFDB_LOCAL_OWNER_ZSTD_LIB}
         OpenSSL::SSL
         OpenSSL::Crypto
         Threads::Threads

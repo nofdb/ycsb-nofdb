@@ -19,8 +19,8 @@ history instead of duplicated source directories.
 - `db/nofdb_db.*`: NoFDB bRPC client backend.
 - `db/merged_backends/direct/`: direct RocksDB backends retained for baseline
   harness builds.
-- `db/merged_backends/queued_nofdb/`: queued owner-worker NoFDB backend used by
-  `ycsb_nofdb_async`.
+- `db/merged_backends/local_owner_nofdb/`: local-owner NoFDB backend used by
+  `ycsb_nofdb_local_owner`.
 - `db/merged_backends/brpc_baseline/`: bRPC RocksDB and TLKV cache baseline backends.
 
 The root `CMakeLists.txt` consumes the NoFDB superproject through `NOFDB_ROOT`

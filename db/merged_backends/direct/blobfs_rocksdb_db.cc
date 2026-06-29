@@ -15,7 +15,7 @@ namespace {
 
 constexpr const char* kDefaultBlobfsRocksDbPath =
     "/tmp/nofdb_blobfs_rocksdb_data";
-constexpr const char* kDefaultBlobfsCacheSizeMb = "512";
+constexpr const char* kDefaultBlobfsCacheSizeMb = "2048";
 constexpr std::uint64_t kDefaultRocksDbBlockCacheSizeMb = 1;
 
 bool HasProperty(const utils::Properties& props, const std::string& key) {

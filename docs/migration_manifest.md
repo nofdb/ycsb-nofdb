@@ -15,7 +15,7 @@ for those deleted snapshots.
 | --- | --- | --- |
 | `ycsb_brpc/` | repository root | Main NoFDB bRPC YCSB harness. |
 | `ycsb_without_rpc/db/{rocksdb_db.*,blobfs_rocksdb_db.*}` | `db/merged_backends/direct/` | Direct RocksDB backend candidates retained for baseline harness builds. |
-| queued NoFDB implementation | `db/merged_backends/queued_nofdb/` | Active NoFDB backend. It routes requests to owner queues and does not use the deleted legacy direct single-node NoFDB backend. |
+| local-owner NoFDB implementation | `db/merged_backends/local_owner_nofdb/` | Active NoFDB backend. It routes requests to local owner-runtime queues and does not use the deleted legacy direct single-node NoFDB backend. |
 | `ycsb_without_rpc/scripts/` | `scripts/direct/` | Single-node/direct experiment helpers. |
 | `baseline_brpc/ycsb/db/{brpc_rocksdb_db.*,tlkvcache_db.*}` | `db/merged_backends/brpc_baseline/` | bRPC RocksDB and TLKV cache backend candidates. |
 | `baseline_brpc/{include,proto,brpc_rocksdb}/` | `baseline_brpc/{include,proto,brpc_rocksdb}/` | Helper client/proto/server-side baseline code used by motivation/evaluation scripts. |
