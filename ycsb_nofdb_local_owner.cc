@@ -114,6 +114,14 @@ bool ParseBool(const std::string& value, bool default_value = false) {
          lowered == "on";
 }
 
+bool EnvBool(const char* name, bool default_value = false) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) {
+    return default_value;
+  }
+  return ParseBool(value, default_value);
+}
+
 std::vector<int> ParseCoreIds(const std::string& value) {
   std::vector<int> cores;
   std::stringstream ss(value);
@@ -1398,6 +1406,9 @@ int main(int argc, const char* argv[]) {
   }
   std::cout.flush();
   std::cerr.flush();
+  if (EnvBool("YCSB_NOFDB_LOCAL_OWNER_GRACEFUL_EXIT", false)) {
+    return EXIT_SUCCESS;
+  }
   std::_Exit(EXIT_SUCCESS);
 #else
   return EXIT_SUCCESS;
