@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "kv_latency_trace/request_trace.h"
 #include <rocksdb/cache.h>
 #include <rocksdb/table.h>
 
@@ -236,6 +237,36 @@ std::string ResolveDbPath(const utils::Properties& props) {
       "rocksdb_path", props.GetProperty("db_path", kDefaultBlobfsRocksDbPath));
 }
 
+std::string ResolveTracePhase(const utils::Properties& props) {
+  const std::string explicit_phase = props.GetProperty("eval09_trace_phase");
+  if (!explicit_phase.empty()) {
+    return explicit_phase;
+  }
+  return GetBool(props, "skip_load", false) ? "run" : "load";
+}
+
+std::unique_ptr<kv_latency_trace::RequestTraceRecorder> BuildTraceRecorder(
+    const utils::Properties& props, const std::string& default_method) {
+  const bool enabled = GetBool(props, "eval09_trace_enabled", false);
+  const std::string samples_output = props.GetProperty(
+      "eval09_trace_samples_output",
+      props.GetProperty("eval09_trace_output", ""));
+  const std::string summary_output =
+      props.GetProperty("eval09_trace_summary_output");
+  const bool effective_enabled =
+      enabled || !samples_output.empty() || !summary_output.empty();
+  if (!effective_enabled) {
+    return nullptr;
+  }
+  const std::string method =
+      props.GetProperty("eval09_trace_method", default_method);
+  return kv_latency_trace::MakeRecorderFromRawValues(
+      effective_enabled, method, ResolveTracePhase(props), samples_output,
+      summary_output, GetUint64(props, "eval09_trace_sample_start_op", 10000),
+      GetUint64(props, "eval09_trace_sample_limit", 10000),
+      GetUint64(props, "eval09_trace_sample_stride", 1));
+}
+
 std::string RequiredProperty(const utils::Properties& props,
                              const std::string& key) {
   const std::string value = props.GetProperty(key);
@@ -265,6 +296,8 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
       prefill_compact_on_close_(
           GetBool(props, "rocksdb_prefill_compact_on_close", false)) {
   std::filesystem::create_directories(db_path_);
+  trace_recorder_ =
+      BuildTraceRecorder(props, props.GetProperty("dbname", "blobfs_rocksdb"));
 
   blobfs_rocksdb::BlobfsEnvConfig config;
   config.db_directory = db_path_;
@@ -277,7 +310,8 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
       GetBool(props, "rocksdb_blobfs_sst_read_storage_probe", true);
   config.monitor_bdev_name = props.GetProperty("rocksdb_blobfs_monitor_bdev");
   config.enable_env_latency_monitor =
-      GetBool(props, "rocksdb_blobfs_env_latency_monitor", true);
+      GetBool(props, "rocksdb_blobfs_env_latency_monitor", true) ||
+      (trace_recorder_ && trace_recorder_->enabled());
   load_monitor_output_ =
       props.GetProperty("rocksdb_blobfs_load_monitor_output");
   run_monitor_output_ = props.GetProperty("rocksdb_blobfs_run_monitor_output");
@@ -308,6 +342,9 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
   std::cout << "BlobFS Env latency monitor: "
             << (config.enable_env_latency_monitor ? "true" : "false")
             << std::endl;
+  std::cout << "BlobFS RocksDB Eval09 request trace: "
+            << (trace_recorder_ && trace_recorder_->enabled() ? "true" : "false")
+            << std::endl;
   std::cout << "BlobFS RocksDB prefill flush WAL on close: "
             << (prefill_flush_wal_on_close_ ? "true" : "false") << std::endl;
   std::cout << "BlobFS RocksDB prefill flush on close: "
@@ -322,14 +359,21 @@ int BlobfsRocksDB::Read(const std::string& table, const std::string& key,
   (void)table;
   (void)fields;
   std::string value;
+  auto trace_scope = trace_recorder_
+                         ? trace_recorder_->MakeScope(
+                               kv_latency_trace::OperationType::kRead, 0)
+                         : kv_latency_trace::RequestTraceScope();
   rocksdb::Status status = db_->Get(read_options_, key, &value);
   if (status.ok()) {
     result.emplace_back(key, value);
+    trace_scope.Finish(true);
     return DB::kOK;
   }
   if (status.IsNotFound()) {
+    trace_scope.Finish(true);
     return DB::kOK;
   }
+  trace_scope.Finish(false);
   FailWithStatus("Read key " + key, status);
   return DB::kErrorNoData;
 }
@@ -359,13 +403,19 @@ int BlobfsRocksDB::Update(const std::string& table, const std::string& key,
 int BlobfsRocksDB::Insert(const std::string& table, const std::string& key,
                           std::vector<KVPair>& values) {
   (void)table;
+  auto trace_scope = trace_recorder_
+                         ? trace_recorder_->MakeScope(
+                               kv_latency_trace::OperationType::kInsert, 0)
+                         : kv_latency_trace::RequestTraceScope();
   rocksdb::Status status;
   for (KVPair& p : values) {
     status = db_->Put(write_options_, key, p.second);
     if (!status.ok()) {
+      trace_scope.Finish(false);
       FailWithStatus("Insert key " + key, status);
     }
   }
+  trace_scope.Finish(true);
   return DB::kOK;
 }
 
@@ -381,18 +431,34 @@ int BlobfsRocksDB::Delete(const std::string& table, const std::string& key) {
 
 int BlobfsRocksDB::Special(const std::string& command) {
   if (command == "PAUSE") {
-    ExportMonitorOrWarn(load_monitor_output_, "load");
-    if (reset_monitor_after_load_) {
+    const std::string current_phase =
+        trace_recorder_ ? trace_recorder_->phase() : "load";
+    ExportMonitorOrWarn(current_phase == "run" ? run_monitor_output_
+                                                : load_monitor_output_,
+                        current_phase);
+    ExportTraceOrWarn(current_phase);
+    if (trace_recorder_) {
+      trace_recorder_->ResetForPhase("run");
+    }
+    if (reset_monitor_after_load_ && current_phase != "run") {
       ResetMonitorOrWarn("before_run");
     }
     return DB::kOK;
   }
   if (command == "STOP") {
     ExportMonitorOrWarn(run_monitor_output_, "run");
+    ExportTraceOrWarn(trace_recorder_ ? trace_recorder_->phase() : "run");
     stopped_ = true;
     return DB::kOK;
   }
   return DB::kOK;
+}
+
+void BlobfsRocksDB::ExportTraceOrWarn(const std::string& label) {
+  if (!trace_recorder_) {
+    return;
+  }
+  trace_recorder_->Export(label);
 }
 
 void BlobfsRocksDB::ExportMonitorOrWarn(const std::string& output_path,
@@ -452,6 +518,8 @@ BlobfsRocksDB::~BlobfsRocksDB() {
   FinalizePrefillIfRequested();
   if (!stopped_) {
     ExportMonitorOrWarn(run_monitor_output_, "destructor");
+    ExportTraceOrWarn(trace_recorder_ ? trace_recorder_->phase()
+                                      : "destructor");
   }
   delete db_;
 }

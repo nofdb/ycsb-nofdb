@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "kv_latency_trace/request_trace.h"
 #include <rocksdb/cache.h>
 #include <rocksdb/table.h>
 
@@ -233,6 +234,36 @@ std::string ResolveDbPath(const utils::Properties &props) {
       "rocksdb_path", props.GetProperty("db_path", kDefaultRocksDbPath));
 }
 
+std::string ResolveTracePhase(const utils::Properties& props) {
+  const std::string explicit_phase = props.GetProperty("eval09_trace_phase");
+  if (!explicit_phase.empty()) {
+    return explicit_phase;
+  }
+  return GetBool(props, "skip_load", false) ? "run" : "load";
+}
+
+std::unique_ptr<kv_latency_trace::RequestTraceRecorder> BuildTraceRecorder(
+    const utils::Properties& props, const std::string& default_method) {
+  const bool enabled = GetBool(props, "eval09_trace_enabled", false);
+  const std::string samples_output = props.GetProperty(
+      "eval09_trace_samples_output",
+      props.GetProperty("eval09_trace_output", ""));
+  const std::string summary_output =
+      props.GetProperty("eval09_trace_summary_output");
+  const bool effective_enabled =
+      enabled || !samples_output.empty() || !summary_output.empty();
+  if (!effective_enabled) {
+    return nullptr;
+  }
+  const std::string method =
+      props.GetProperty("eval09_trace_method", default_method);
+  return kv_latency_trace::MakeRecorderFromRawValues(
+      effective_enabled, method, ResolveTracePhase(props), samples_output,
+      summary_output, GetUint64(props, "eval09_trace_sample_start_op", 10000),
+      GetUint64(props, "eval09_trace_sample_limit", 10000),
+      GetUint64(props, "eval09_trace_sample_stride", 1));
+}
+
 void FailWithStatus(const std::string &operation, const rocksdb::Status &status) {
   std::cerr << operation << " failed: " << status.ToString() << std::endl;
   std::exit(EXIT_FAILURE);
@@ -256,8 +287,12 @@ RocksDB::RocksDB(const utils::Properties &props)
       reset_monitor_after_load_(
           GetBool(props, "rocksdb_env_reset_monitor_after_load", true)) {
   std::filesystem::create_directories(db_path_);
+  trace_recorder_ = BuildTraceRecorder(props, props.GetProperty("dbname", "rocksdb"));
   rocksdb::Options options = BuildOptions(props);
-  if (GetBool(props, "rocksdb_env_latency_monitor", false)) {
+  const bool enable_env_instrumentation =
+      GetBool(props, "rocksdb_env_latency_monitor", false) ||
+      (trace_recorder_ && trace_recorder_->enabled());
+  if (enable_env_instrumentation) {
     env_monitor_ = std::make_shared<rocksdb_env_monitor::EnvLatencyMonitor>();
     instrumented_env_ = rocksdb_env_monitor::NewInstrumentedEnv(
         rocksdb::Env::Default(), env_monitor_);
@@ -278,6 +313,9 @@ RocksDB::RocksDB(const utils::Properties &props)
             << (prefill_compact_on_close_ ? "true" : "false") << std::endl;
   std::cout << "RocksDB Env latency monitor: "
             << (env_monitor_ ? "true" : "false") << std::endl;
+  std::cout << "RocksDB Eval09 request trace: "
+            << (trace_recorder_ && trace_recorder_->enabled() ? "true" : "false")
+            << std::endl;
 }
 
 int RocksDB::Read(const std::string &table, const std::string &key,
@@ -286,14 +324,21 @@ int RocksDB::Read(const std::string &table, const std::string &key,
   (void)table;
   (void)fields;
   std::string value;
+  auto trace_scope = trace_recorder_
+                         ? trace_recorder_->MakeScope(
+                               kv_latency_trace::OperationType::kRead, 0)
+                         : kv_latency_trace::RequestTraceScope();
   rocksdb::Status status = db_->Get(read_options_, key, &value);
   if (status.ok()) {
     result.emplace_back(key, value);
+    trace_scope.Finish(true);
     return DB::kOK;
   }
   if (status.IsNotFound()) {
+    trace_scope.Finish(true);
     return DB::kOK;
   }
+  trace_scope.Finish(false);
   FailWithStatus("Read key " + key, status);
   return DB::kErrorNoData;
 }
@@ -323,13 +368,19 @@ int RocksDB::Update(const std::string &table, const std::string &key,
 int RocksDB::Insert(const std::string &table, const std::string &key,
                     std::vector<KVPair> &values) {
   (void)table;
+  auto trace_scope = trace_recorder_
+                         ? trace_recorder_->MakeScope(
+                               kv_latency_trace::OperationType::kInsert, 0)
+                         : kv_latency_trace::RequestTraceScope();
   rocksdb::Status status;
   for (KVPair &p : values) {
     status = db_->Put(write_options_, key, p.second);
     if (!status.ok()) {
+      trace_scope.Finish(false);
       FailWithStatus("Insert key " + key, status);
     }
   }
+  trace_scope.Finish(true);
   return DB::kOK;
 }
 
@@ -345,18 +396,34 @@ int RocksDB::Delete(const std::string &table, const std::string &key) {
 
 int RocksDB::Special(const std::string &command) {
   if (command == "PAUSE") {
-    ExportMonitorOrWarn(load_monitor_output_, "load");
-    if (reset_monitor_after_load_) {
+    const std::string current_phase =
+        trace_recorder_ ? trace_recorder_->phase() : "load";
+    ExportMonitorOrWarn(current_phase == "run" ? run_monitor_output_
+                                                : load_monitor_output_,
+                        current_phase);
+    ExportTraceOrWarn(current_phase);
+    if (trace_recorder_) {
+      trace_recorder_->ResetForPhase("run");
+    }
+    if (reset_monitor_after_load_ && current_phase != "run") {
       ResetMonitorOrWarn("before_run");
     }
     return DB::kOK;
   }
   if (command == "STOP") {
     ExportMonitorOrWarn(run_monitor_output_, "run");
+    ExportTraceOrWarn(trace_recorder_ ? trace_recorder_->phase() : "run");
     stopped_ = true;
     return DB::kOK;
   }
   return DB::kOK;
+}
+
+void RocksDB::ExportTraceOrWarn(const std::string &label) {
+  if (!trace_recorder_) {
+    return;
+  }
+  trace_recorder_->Export(label);
 }
 
 void RocksDB::ExportMonitorOrWarn(const std::string &output_path,
@@ -420,6 +487,7 @@ RocksDB::~RocksDB() {
   FinalizePrefillIfRequested();
   if (!stopped_) {
     ExportMonitorOrWarn(run_monitor_output_, "destructor");
+    ExportTraceOrWarn(trace_recorder_ ? trace_recorder_->phase() : "destructor");
   }
   delete db_;
 }

@@ -3,6 +3,7 @@
 
 #include "core/db.h"
 #include "core/properties.h"
+#include "kv_latency_trace/request_trace.h"
 #include "rocksdb_env_monitor/env_latency_monitor.h"
 
 #include <rocksdb/db.h>
@@ -44,8 +45,10 @@ namespace ycsbc
         void ExportMonitorOrWarn(const std::string &output_path,
                                  const std::string &label);
         void ResetMonitorOrWarn(const std::string &label);
+        void ExportTraceOrWarn(const std::string &label);
 
         std::shared_ptr<rocksdb_env_monitor::EnvLatencyMonitor> env_monitor_;
+        std::unique_ptr<kv_latency_trace::RequestTraceRecorder> trace_recorder_;
         std::unique_ptr<rocksdb::Env> instrumented_env_;
         rocksdb::DB *db_ = nullptr;
         rocksdb::ReadOptions read_options_;

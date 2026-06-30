@@ -741,6 +741,27 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         props.SetProperty("phase_pause_seconds", argv[argindex]);
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-eval09_trace_enabled") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_method") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_phase") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_output") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_samples_output") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_summary_output") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_sample_start_op") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_sample_limit") == 0 ||
+             strcmp(argv[argindex], "-eval09_trace_sample_stride") == 0)
+    {
+        std::string key = argv[argindex];
+        key.erase(0, 1);
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty(key, argv[argindex]);
+        argindex++;
+    }
     // 添加 requestdistribution 参数
     else if (strcmp(argv[argindex], "-requestdistribution") == 0)
     {
@@ -871,6 +892,9 @@ void UsageMessage(const char *command) {
   cout << "  -use_rdma: true or false for bRPC channel RDMA transport" << endl;
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
   cout << "  -histogram_export_file: machine-readable latency histogram CSV output file" << endl;
+  cout << "  -eval09_trace_enabled: true or false; enable sampled KV/storage split trace" << endl;
+  cout << "  -eval09_trace_samples_output: sampled request trace TSV output file" << endl;
+  cout << "  -eval09_trace_summary_output: sampled trace summary TSV output file" << endl;
 }
 
 bool ParseBoolProperty(const utils::Properties &props, const std::string &key, bool default_value) {

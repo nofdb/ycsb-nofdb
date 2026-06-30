@@ -4,6 +4,7 @@
 #include "blobfs_rocksdb/rocksdb_blobfs_env.h"
 #include "core/db.h"
 #include "core/properties.h"
+#include "kv_latency_trace/request_trace.h"
 
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
@@ -43,8 +44,10 @@ class BlobfsRocksDB : public DB {
   void ExportMonitorOrWarn(const std::string& output_path,
                            const std::string& label);
   void ResetMonitorOrWarn(const std::string& label);
+  void ExportTraceOrWarn(const std::string& label);
 
   std::unique_ptr<blobfs_rocksdb::BlobfsEnvHandle> blobfs_env_;
+  std::unique_ptr<kv_latency_trace::RequestTraceRecorder> trace_recorder_;
   rocksdb::DB* db_ = nullptr;
   rocksdb::ReadOptions read_options_;
   rocksdb::WriteOptions write_options_;

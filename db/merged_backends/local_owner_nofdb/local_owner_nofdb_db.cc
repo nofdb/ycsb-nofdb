@@ -25,7 +25,7 @@ ROCKSDB_NAMESPACE::Status InvalidTicket(const char* message) {
 
 ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForPut(
     uint64_t owner, const std::string* request_key,
-    const std::string* request_value) {
+    const std::string* request_value, bool enable_trace) {
   if (request_key == nullptr || request_value == nullptr) {
     return InvalidTicket("invalid local owner put request storage");
   }
@@ -40,12 +40,13 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForPut(
   key = request_key;
   value = request_value;
   read_value = nullptr;
+  trace_enabled = enable_trace;
   status = ROCKSDB_NAMESPACE::Status::OK();
   return status;
 }
 
 ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForDelete(
-    uint64_t owner, const std::string* request_key) {
+    uint64_t owner, const std::string* request_key, bool enable_trace) {
   if (request_key == nullptr) {
     return InvalidTicket("invalid local owner delete request storage");
   }
@@ -60,12 +61,14 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForDelete(
   key = request_key;
   value = nullptr;
   read_value = nullptr;
+  trace_enabled = enable_trace;
   status = ROCKSDB_NAMESPACE::Status::OK();
   return status;
 }
 
 ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForGet(
-    uint64_t owner, const std::string* request_key, std::string* result_value) {
+    uint64_t owner, const std::string* request_key, std::string* result_value,
+    bool enable_trace) {
   if (request_key == nullptr || result_value == nullptr) {
     return InvalidTicket("invalid local owner get request storage");
   }
@@ -80,6 +83,7 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForGet(
   key = request_key;
   value = nullptr;
   read_value = result_value;
+  trace_enabled = enable_trace;
   status = ROCKSDB_NAMESPACE::Status::OK();
   return status;
 }
@@ -103,6 +107,7 @@ void LocalOwnerNoFDB::LocalOwnerRequest::ReapCompleted() {
   key = nullptr;
   value = nullptr;
   read_value = nullptr;
+  trace_enabled = false;
   status = ROCKSDB_NAMESPACE::Status::OK();
   state.store(kEmpty, std::memory_order_release);
 }
@@ -315,6 +320,7 @@ bool LocalOwnerNoFDB::SubmitPending(OwnerState* owner) {
       case LocalOwnerRequest::Op::kPut: {
         ROCKSDB_NAMESPACE::WriteOptions options;
         options.sync = false;
+        request->runtime.EnableWriteTrace(request->trace_enabled);
         status = nofdb_->SubmitOwnerRuntimePut(
             options, ROCKSDB_NAMESPACE::Slice(*request->key),
             ROCKSDB_NAMESPACE::Slice(*request->value), request->owner_id,
@@ -324,6 +330,7 @@ bool LocalOwnerNoFDB::SubmitPending(OwnerState* owner) {
       case LocalOwnerRequest::Op::kDelete: {
         ROCKSDB_NAMESPACE::WriteOptions options;
         options.sync = false;
+        request->runtime.EnableWriteTrace(request->trace_enabled);
         status = nofdb_->SubmitOwnerRuntimeDelete(
             options, ROCKSDB_NAMESPACE::Slice(*request->key),
             request->owner_id, &request->runtime);
@@ -331,6 +338,7 @@ bool LocalOwnerNoFDB::SubmitPending(OwnerState* owner) {
       }
       case LocalOwnerRequest::Op::kGet: {
         ROCKSDB_NAMESPACE::ReadOptions options;
+        request->runtime.EnableReadTrace(request->trace_enabled);
         status = nofdb_->SubmitOwnerRuntimeGet(
             options, ROCKSDB_NAMESPACE::Slice(*request->key),
             request->owner_id, request->read_value, &request->runtime);
@@ -399,14 +407,14 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::Enqueue(
 
 ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::SubmitPut(
     const std::string& key, const std::string& value, uint64_t thread_id,
-    WriteTicket* ticket) {
+    WriteTicket* ticket, bool enable_trace) {
   (void)thread_id;
   if (ticket == nullptr) {
     return InvalidTicket("invalid local owner write ticket");
   }
   const uint64_t owner = RouteOwnerForKey(key);
   ROCKSDB_NAMESPACE::Status status =
-      ticket->request.ResetForPut(owner, &key, &value);
+      ticket->request.ResetForPut(owner, &key, &value, enable_trace);
   if (!status.ok()) {
     return status;
   }
@@ -414,13 +422,15 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::SubmitPut(
 }
 
 ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::SubmitDelete(
-    const std::string& key, uint64_t thread_id, WriteTicket* ticket) {
+    const std::string& key, uint64_t thread_id, WriteTicket* ticket,
+    bool enable_trace) {
   (void)thread_id;
   if (ticket == nullptr) {
     return InvalidTicket("invalid local owner delete ticket");
   }
   const uint64_t owner = RouteOwnerForKey(key);
-  ROCKSDB_NAMESPACE::Status status = ticket->request.ResetForDelete(owner, &key);
+  ROCKSDB_NAMESPACE::Status status =
+      ticket->request.ResetForDelete(owner, &key, enable_trace);
   if (!status.ok()) {
     return status;
   }
@@ -475,14 +485,14 @@ uint32_t LocalOwnerNoFDB::PollWrite(uint64_t thread_id, uint32_t budget) {
 
 ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::SubmitRead(
     const std::string& key, uint64_t thread_id, std::string* value,
-    ReadTicket* ticket) {
+    ReadTicket* ticket, bool enable_trace) {
   (void)thread_id;
   if (ticket == nullptr) {
     return InvalidTicket("invalid local owner read ticket");
   }
   const uint64_t owner = RouteOwnerForKey(key);
   ROCKSDB_NAMESPACE::Status status =
-      ticket->request.ResetForGet(owner, &key, value);
+      ticket->request.ResetForGet(owner, &key, value, enable_trace);
   if (!status.ok()) {
     return status;
   }

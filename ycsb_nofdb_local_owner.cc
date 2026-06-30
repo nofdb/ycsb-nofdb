@@ -1,4 +1,5 @@
 #include <cassert>
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include "core/utils.h"
 #include "db/nofdb/nofdb_config_default.h"
 #include "db/merged_backends/local_owner_nofdb/local_owner_nofdb_db.h"
+#include "kv_latency_trace/request_trace.h"
 
 namespace {
 
@@ -30,6 +32,7 @@ using Clock = std::chrono::steady_clock;
 
 std::string g_export_file;
 std::string g_ioengine_export_file;
+std::unique_ptr<kv_latency_trace::RequestTraceRecorder> g_eval09_trace_recorder;
 bool g_quiet = false;
 
 [[noreturn]] void FailWorker(const std::string& message) {
@@ -40,6 +43,9 @@ struct AsyncWriteSlot {
   ycsbc::LocalOwnerNoFDB::WriteTicket ticket;
   bool active = false;
   Clock::time_point start;
+  uint64_t trace_op_id = 0;
+  uint64_t trace_start_ns = 0;
+  bool trace_sampled = false;
   std::string key;
   std::string value;
 };
@@ -48,6 +54,9 @@ struct AsyncReadSlot {
   ycsbc::LocalOwnerNoFDB::ReadTicket ticket;
   bool active = false;
   Clock::time_point start;
+  uint64_t trace_op_id = 0;
+  uint64_t trace_start_ns = 0;
+  bool trace_sampled = false;
   std::string key;
   std::string value;
 };
@@ -66,6 +75,9 @@ struct AsyncRunSlot {
   bool active = false;
   AsyncRunOp op = AsyncRunOp::kRead;
   Clock::time_point start;
+  uint64_t trace_op_id = 0;
+  uint64_t trace_start_ns = 0;
+  bool trace_sampled = false;
   std::string key;
   std::string value;
   std::string read_value;
@@ -98,6 +110,9 @@ void UsageMessage(const char* command) {
             << "  -nofdb_owner_core_ids comma-separated-cores\n"
             << "  -nofdb_require_owner_affinity true|false\n"
             << "  -eval09_batch_manifest path\n"
+            << "  -eval09_trace_enabled true|false\n"
+            << "  -eval09_trace_samples_output path\n"
+            << "  -eval09_trace_summary_output path\n"
             << "  -exportfile path\n"
             << "  -nofdb_ioengine_export path\n"
             << "  -quiet true|false\n";
@@ -121,6 +136,50 @@ bool EnvBool(const char* name, bool default_value = false) {
     return default_value;
   }
   return ParseBool(value, default_value);
+}
+
+bool HasProperty(const utils::Properties& props, const std::string& key) {
+  return props.properties().find(key) != props.properties().end();
+}
+
+uint64_t GetUint64Property(const utils::Properties& props,
+                           const std::string& key,
+                           uint64_t default_value) {
+  if (!HasProperty(props, key)) {
+    return default_value;
+  }
+  return std::stoull(props.GetProperty(key));
+}
+
+std::string ResolveEval09TracePhase(const utils::Properties& props) {
+  const std::string explicit_phase = props.GetProperty("eval09_trace_phase");
+  if (!explicit_phase.empty()) {
+    return explicit_phase;
+  }
+  return ParseBool(props.GetProperty("skip_load", "false")) ? "run" : "load";
+}
+
+std::unique_ptr<kv_latency_trace::RequestTraceRecorder>
+BuildEval09TraceRecorder(const utils::Properties& props) {
+  const bool enabled = ParseBool(props.GetProperty("eval09_trace_enabled", "false"));
+  const std::string samples_output = props.GetProperty(
+      "eval09_trace_samples_output",
+      props.GetProperty("eval09_trace_output", ""));
+  const std::string summary_output =
+      props.GetProperty("eval09_trace_summary_output");
+  const bool effective_enabled =
+      enabled || !samples_output.empty() || !summary_output.empty();
+  if (!effective_enabled) {
+    return nullptr;
+  }
+  return kv_latency_trace::MakeRecorderFromRawValues(
+      effective_enabled,
+      props.GetProperty("eval09_trace_method",
+                        props.GetProperty("dbname", "nofdb_local_owner")),
+      ResolveEval09TracePhase(props), samples_output, summary_output,
+      GetUint64Property(props, "eval09_trace_sample_start_op", 10000),
+      GetUint64Property(props, "eval09_trace_sample_limit", 10000),
+      GetUint64Property(props, "eval09_trace_sample_stride", 1));
 }
 
 std::vector<int> ParseCoreIds(const std::string& value) {
@@ -238,6 +297,16 @@ std::string ParseCommandLine(int argc, const char* argv[],
     } else if (arg == "-eval09_batch_manifest") {
       props->SetProperty("eval09_batch_manifest",
                          RequireValue(argc, argv, &argindex));
+    } else if (arg == "-eval09_trace_enabled" ||
+               arg == "-eval09_trace_method" ||
+               arg == "-eval09_trace_phase" ||
+               arg == "-eval09_trace_output" ||
+               arg == "-eval09_trace_samples_output" ||
+               arg == "-eval09_trace_summary_output" ||
+               arg == "-eval09_trace_sample_start_op" ||
+               arg == "-eval09_trace_sample_limit" ||
+               arg == "-eval09_trace_sample_stride") {
+      props->SetProperty(arg.substr(1), RequireValue(argc, argv, &argindex));
     } else if (arg == "-rocksdb_path" || arg == "-db_path") {
       props->SetProperty(arg == "-db_path" ? "db_path" : "rocksdb_path",
                          RequireValue(argc, argv, &argindex));
@@ -338,6 +407,108 @@ void BuildRunValue(ycsbc::CoreWorkload* workload, std::string* value,
   }
 }
 
+template <typename Slot>
+void StartEval09Trace(Slot* slot, kv_latency_trace::OperationType operation,
+                      size_t thread_id) {
+  if (slot == nullptr || !g_eval09_trace_recorder ||
+      !g_eval09_trace_recorder->enabled()) {
+    if (slot != nullptr) {
+      slot->trace_sampled = false;
+      slot->trace_op_id = 0;
+      slot->trace_start_ns = 0;
+    }
+    return;
+  }
+  slot->trace_op_id = g_eval09_trace_recorder->NextOpId();
+  slot->trace_sampled =
+      g_eval09_trace_recorder->ShouldSample(slot->trace_op_id);
+  slot->trace_start_ns =
+      slot->trace_sampled ? kv_latency_trace::NowNs() : 0;
+  (void)operation;
+  (void)thread_id;
+}
+
+std::vector<kv_latency_trace::StorageEvent> BuildNoFDBWriteStorageEvents(
+    const ROCKSDB_NAMESPACE::NoFDBForegroundWriteTrace& trace, bool ok) {
+  std::vector<kv_latency_trace::StorageEvent> events;
+  kv_latency_trace::StorageEvent wal;
+  wal.layer = "nofdb_io";
+  wal.file_type = "wal";
+  wal.operation = "foreground_wal_submit_wait";
+  wal.bytes = trace.aligned_wal_bytes;
+  wal.latency_ns = (trace.wal_submit_us + trace.wal_wait_us) * 1000ULL;
+  wal.ok = ok;
+  events.push_back(std::move(wal));
+  return events;
+}
+
+std::vector<kv_latency_trace::StorageEvent> BuildNoFDBReadStorageEvents(
+    const ROCKSDB_NAMESPACE::NoFDBForegroundReadTrace& trace, bool ok) {
+  std::vector<kv_latency_trace::StorageEvent> events;
+  const uint64_t storage_us =
+      trace.value_io_prepare_submit_us + trace.value_io_wait_us;
+  if (storage_us == 0 && trace.value_io_subop_count == 0) {
+    return events;
+  }
+  kv_latency_trace::StorageEvent value_io;
+  value_io.layer = "nofdb_io";
+  value_io.file_type = "value";
+  value_io.operation = "foreground_value_read_submit_wait";
+  value_io.bytes = 0;
+  value_io.latency_ns = storage_us * 1000ULL;
+  value_io.ok = ok;
+  events.push_back(std::move(value_io));
+  return events;
+}
+
+void RecordEval09WriteTrace(const AsyncWriteSlot& slot, size_t thread_id,
+                            bool ok) {
+  if (!slot.trace_sampled || !g_eval09_trace_recorder) {
+    return;
+  }
+  const auto& trace = slot.ticket.request.runtime.write_trace();
+  g_eval09_trace_recorder->RecordSynthetic(
+      kv_latency_trace::OperationType::kInsert, thread_id, slot.trace_op_id,
+      slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
+      BuildNoFDBWriteStorageEvents(trace, ok));
+}
+
+void RecordEval09ReadTrace(const AsyncReadSlot& slot, size_t thread_id,
+                           bool ok) {
+  if (!slot.trace_sampled || !g_eval09_trace_recorder) {
+    return;
+  }
+  const auto& trace = slot.ticket.request.runtime.read_trace();
+  g_eval09_trace_recorder->RecordSynthetic(
+      kv_latency_trace::OperationType::kRead, thread_id, slot.trace_op_id,
+      slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
+      BuildNoFDBReadStorageEvents(trace, ok));
+}
+
+void RecordEval09RunWriteTrace(const AsyncRunSlot& slot, size_t thread_id,
+                               bool ok) {
+  if (!slot.trace_sampled || !g_eval09_trace_recorder) {
+    return;
+  }
+  const auto& trace = slot.write_ticket.request.runtime.write_trace();
+  g_eval09_trace_recorder->RecordSynthetic(
+      kv_latency_trace::OperationType::kInsert, thread_id, slot.trace_op_id,
+      slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
+      BuildNoFDBWriteStorageEvents(trace, ok));
+}
+
+void RecordEval09RunReadTrace(const AsyncRunSlot& slot, size_t thread_id,
+                              bool ok) {
+  if (!slot.trace_sampled || !g_eval09_trace_recorder) {
+    return;
+  }
+  const auto& trace = slot.read_ticket.request.runtime.read_trace();
+  g_eval09_trace_recorder->RecordSynthetic(
+      kv_latency_trace::OperationType::kRead, thread_id, slot.trace_op_id,
+      slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
+      BuildNoFDBReadStorageEvents(trace, ok));
+}
+
 void DrainWriteReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
                      std::deque<size_t>* pending,
                      std::vector<AsyncWriteSlot>* slots, Histogram* hist,
@@ -356,6 +527,7 @@ void DrainWriteReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
       continue;
     }
     if (!status.ok()) {
+      RecordEval09WriteTrace(slot, thread_id, false);
       db->ReapWrite(&slot.ticket);
       slot.active = false;
       iter = pending->erase(iter);
@@ -368,6 +540,7 @@ void DrainWriteReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
             end - slot.start)
             .count();
     hist->Add(duration_us);
+    RecordEval09WriteTrace(slot, thread_id, true);
     db->ReapWrite(&slot.ticket);
     slot.active = false;
     iter = pending->erase(iter);
@@ -400,9 +573,12 @@ size_t DelegateAsyncLoad(ycsbc::LocalOwnerNoFDB* db,
       AsyncWriteSlot& slot = slots[slot_index];
 
       BuildOneValue(workload, &slot.key, &slot.value, thread_id, twitter_trace);
+      StartEval09Trace(&slot, kv_latency_trace::OperationType::kInsert,
+                       thread_id);
       slot.start = Clock::now();
       ROCKSDB_NAMESPACE::Status status =
-          db->SubmitPut(slot.key, slot.value, thread_id, &slot.ticket);
+          db->SubmitPut(slot.key, slot.value, thread_id, &slot.ticket,
+                        slot.trace_sampled);
       while (status.IsBusy()) {
         if (use_deadline && Clock::now() >= deadline) {
           free_slots.push_front(slot_index);
@@ -412,7 +588,8 @@ size_t DelegateAsyncLoad(ycsbc::LocalOwnerNoFDB* db,
         DrainWriteReady(db, thread_id, &pending, &slots, hist.get(),
                         &completed, &saw_progress);
         CpuRelax();
-        status = db->SubmitPut(slot.key, slot.value, thread_id, &slot.ticket);
+        status = db->SubmitPut(slot.key, slot.value, thread_id, &slot.ticket,
+                               slot.trace_sampled);
       }
       if (status.IsBusy()) {
         break;
@@ -482,6 +659,7 @@ void DrainReadReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
       continue;
     }
     if (!status.ok() && !status.IsNotFound()) {
+      RecordEval09ReadTrace(slot, thread_id, false);
       db->ReapRead(&slot.ticket);
       slot.active = false;
       iter = pending->erase(iter);
@@ -497,6 +675,7 @@ void DrainReadReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
     if (status.IsNotFound()) {
       ++result->notfound;
     }
+    RecordEval09ReadTrace(slot, thread_id, status.ok() || status.IsNotFound());
     db->ReapRead(&slot.ticket);
     slot.active = false;
     iter = pending->erase(iter);
@@ -532,14 +711,18 @@ AsyncReadResult DelegateAsyncReadRun(ycsbc::LocalOwnerNoFDB* db,
 
       slot.key = NextRunKey(workload, thread_id, twitter_trace);
       slot.value.clear();
+      StartEval09Trace(&slot, kv_latency_trace::OperationType::kRead,
+                       thread_id);
       slot.start = Clock::now();
       ROCKSDB_NAMESPACE::Status status =
-          db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket);
+          db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket,
+                         slot.trace_sampled);
       while (status.IsBusy()) {
         DrainReadReady(db, thread_id, &pending, &slots, hist.get(), &result,
                        &saw_progress);
         CpuRelax();
-        status = db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket);
+        status = db->SubmitRead(slot.key, thread_id, &slot.value, &slot.ticket,
+                                slot.trace_sampled);
       }
       if (!status.ok()) {
         FailWorker("local owner NoFDB read submit failed: " + status.ToString());
@@ -603,8 +786,10 @@ void DrainRunReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
     if (!status.ok() && !status.IsNotFound()) {
       if (slot.op == AsyncRunOp::kRead ||
           slot.op == AsyncRunOp::kReadModifyWriteRead) {
+        RecordEval09RunReadTrace(slot, thread_id, false);
         db->ReapRead(&slot.read_ticket);
       } else {
+        RecordEval09RunWriteTrace(slot, thread_id, false);
         db->ReapWrite(&slot.write_ticket);
       }
       slot.active = false;
@@ -623,6 +808,8 @@ void DrainRunReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
       if (status.IsNotFound()) {
         ++result->read_notfound;
       }
+      RecordEval09RunReadTrace(slot, thread_id,
+                               status.ok() || status.IsNotFound());
       db->ReapRead(&slot.read_ticket);
       ++result->reads;
       slot.active = false;
@@ -635,14 +822,20 @@ void DrainRunReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
       if (status.IsNotFound()) {
         ++result->read_notfound;
       }
+      RecordEval09RunReadTrace(slot, thread_id,
+                               status.ok() || status.IsNotFound());
       db->ReapRead(&slot.read_ticket);
       slot.op = AsyncRunOp::kReadModifyWriteWrite;
+      StartEval09Trace(&slot, kv_latency_trace::OperationType::kInsert,
+                       thread_id);
       ROCKSDB_NAMESPACE::Status write_status =
-          db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket);
+          db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket,
+                        slot.trace_sampled);
       while (write_status.IsBusy()) {
         CpuRelax();
         write_status =
-            db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket);
+            db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket,
+                          slot.trace_sampled);
       }
       if (!write_status.ok()) {
         slot.active = false;
@@ -656,6 +849,7 @@ void DrainRunReady(ycsbc::LocalOwnerNoFDB* db, size_t thread_id,
     }
 
     update_hist->Add(duration_us);
+    RecordEval09RunWriteTrace(slot, thread_id, true);
     db->ReapWrite(&slot.write_ticket);
     if (slot.op == AsyncRunOp::kInsert) {
       workload->AcknowledgeTransactionInsert(slot.insert_key_num);
@@ -703,17 +897,19 @@ AsyncRunResult DelegateAsyncRun(ycsbc::LocalOwnerNoFDB* db,
         slot.op = AsyncRunOp::kRead;
         slot.key = NextRunKey(workload, thread_id, twitter_trace);
         slot.read_value.clear();
+        StartEval09Trace(&slot, kv_latency_trace::OperationType::kRead,
+                         thread_id);
         slot.start = Clock::now();
         ROCKSDB_NAMESPACE::Status status =
             db->SubmitRead(slot.key, thread_id, &slot.read_value,
-                           &slot.read_ticket);
+                           &slot.read_ticket, slot.trace_sampled);
         while (status.IsBusy()) {
           DrainRunReady(db, thread_id, workload, &pending, &slots,
                         read_hist.get(), update_hist.get(), &result,
                         &saw_progress);
           CpuRelax();
           status = db->SubmitRead(slot.key, thread_id, &slot.read_value,
-                                  &slot.read_ticket);
+                                  &slot.read_ticket, slot.trace_sampled);
         }
         if (!status.ok()) {
           FailWorker("local owner NoFDB read submit failed: " + status.ToString());
@@ -722,16 +918,19 @@ AsyncRunResult DelegateAsyncRun(ycsbc::LocalOwnerNoFDB* db,
         slot.op = AsyncRunOp::kUpdate;
         slot.key = NextRunKey(workload, thread_id, twitter_trace);
         BuildRunValue(workload, &slot.value, thread_id, twitter_trace);
+        StartEval09Trace(&slot, kv_latency_trace::OperationType::kInsert,
+                         thread_id);
         slot.start = Clock::now();
         ROCKSDB_NAMESPACE::Status status =
-            db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket);
+            db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket,
+                          slot.trace_sampled);
         while (status.IsBusy()) {
           DrainRunReady(db, thread_id, workload, &pending, &slots,
                         read_hist.get(), update_hist.get(), &result,
                         &saw_progress);
           CpuRelax();
           status = db->SubmitPut(slot.key, slot.value, thread_id,
-                                 &slot.write_ticket);
+                                 &slot.write_ticket, slot.trace_sampled);
         }
         if (!status.ok()) {
           FailWorker("local owner NoFDB update submit failed: " + status.ToString());
@@ -740,16 +939,19 @@ AsyncRunResult DelegateAsyncRun(ycsbc::LocalOwnerNoFDB* db,
         slot.op = AsyncRunOp::kInsert;
         slot.key = workload->NextTransactionInsertKey(&slot.insert_key_num);
         BuildRunValue(workload, &slot.value, thread_id, twitter_trace);
+        StartEval09Trace(&slot, kv_latency_trace::OperationType::kInsert,
+                         thread_id);
         slot.start = Clock::now();
         ROCKSDB_NAMESPACE::Status status =
-            db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket);
+            db->SubmitPut(slot.key, slot.value, thread_id, &slot.write_ticket,
+                          slot.trace_sampled);
         while (status.IsBusy()) {
           DrainRunReady(db, thread_id, workload, &pending, &slots,
                         read_hist.get(), update_hist.get(), &result,
                         &saw_progress);
           CpuRelax();
           status = db->SubmitPut(slot.key, slot.value, thread_id,
-                                 &slot.write_ticket);
+                                 &slot.write_ticket, slot.trace_sampled);
         }
         if (!status.ok()) {
           FailWorker("local owner NoFDB insert submit failed: " +
@@ -760,17 +962,19 @@ AsyncRunResult DelegateAsyncRun(ycsbc::LocalOwnerNoFDB* db,
         slot.key = NextRunKey(workload, thread_id, twitter_trace);
         BuildRunValue(workload, &slot.value, thread_id, twitter_trace);
         slot.read_value.clear();
+        StartEval09Trace(&slot, kv_latency_trace::OperationType::kRead,
+                         thread_id);
         slot.start = Clock::now();
         ROCKSDB_NAMESPACE::Status status =
             db->SubmitRead(slot.key, thread_id, &slot.read_value,
-                           &slot.read_ticket);
+                           &slot.read_ticket, slot.trace_sampled);
         while (status.IsBusy()) {
           DrainRunReady(db, thread_id, workload, &pending, &slots,
                         read_hist.get(), update_hist.get(), &result,
                         &saw_progress);
           CpuRelax();
           status = db->SubmitRead(slot.key, thread_id, &slot.read_value,
-                                  &slot.read_ticket);
+                                  &slot.read_ticket, slot.trace_sampled);
         }
         if (!status.ok()) {
           FailWorker("local owner NoFDB read-modify-write read submit failed: " +
@@ -1363,6 +1567,7 @@ void RunEval09RunPhase(ycsbc::LocalOwnerNoFDB* db,
 int main(int argc, const char* argv[]) {
   utils::Properties props;
   const std::string file_name = ParseCommandLine(argc, argv, &props);
+  g_eval09_trace_recorder = BuildEval09TraceRecorder(props);
 
   const std::string dbname =
       props.GetProperty("dbname", "nofdb_local_owner");
@@ -1484,6 +1689,10 @@ int main(int argc, const char* argv[]) {
       size_t loaded_records = 0;
       for (const Eval09BatchPhase& phase : phases) {
         utils::Properties phase_props = LoadPhaseProperties(props, phase.profile);
+        if (g_eval09_trace_recorder) {
+          g_eval09_trace_recorder->ResetForPhase(
+              phase.phase == "load" ? "load" : "run");
+        }
         phase_props.SetProperty("nofdb_routing_mode", db.RoutingModeName());
         phase_props.SetProperty("nofdb_route_hash", db.RouteHashName());
         phase_props.SetProperty("nofdb_owner_count",
@@ -1495,6 +1704,9 @@ int main(int argc, const char* argv[]) {
               RunEval09LoadPhase(&db, phase_props, phase.profile, num_threads,
                                   iodepth, phase.export_file,
                                   phase.ioengine_file);
+          if (g_eval09_trace_recorder) {
+            g_eval09_trace_recorder->Export("load");
+          }
         } else if (phase.phase == "run") {
           if (loaded_records == 0) {
             throw std::runtime_error(
@@ -1503,6 +1715,9 @@ int main(int argc, const char* argv[]) {
           RunEval09RunPhase(&db, phase_props, phase.profile, num_threads,
                             iodepth, loaded_records, phase.export_file,
                             phase.ioengine_file);
+          if (g_eval09_trace_recorder) {
+            g_eval09_trace_recorder->Export("run");
+          }
         } else {
           throw std::runtime_error("unknown Eval09 batch phase: " +
                                    phase.phase);
@@ -1637,6 +1852,9 @@ int main(int argc, const char* argv[]) {
         db.GetIOEngineBreakdownStatsForExport(true), false);
   }
 #endif
+  if (!skip_load && g_eval09_trace_recorder) {
+    g_eval09_trace_recorder->Export("load");
+  }
 
   if (!load_only) {
     if (completed == 0) {
@@ -1657,6 +1875,9 @@ int main(int argc, const char* argv[]) {
     run_workload->Init(run_props);
     if (twitter_trace) {
       TwitterWorkload(run_workload)->ResetIterator();
+    }
+    if (g_eval09_trace_recorder) {
+      g_eval09_trace_recorder->ResetForPhase("run");
     }
 
     const size_t operation_count =
@@ -1744,6 +1965,9 @@ int main(int argc, const char* argv[]) {
         run_result.completed, run_result.completed * user_bytes_per_op,
         db.GetIOEngineBreakdownStatsForExport(true), !skip_load);
 #endif
+    if (g_eval09_trace_recorder) {
+      g_eval09_trace_recorder->Export("run");
+    }
   }
 
   out->flush();

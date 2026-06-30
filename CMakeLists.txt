@@ -240,6 +240,7 @@ if(YCSB_DIRECT_ROCKSDB_BACKEND)
 
     list(APPEND YCSB_SOURCES
         db/merged_backends/direct/rocksdb_db.cc
+        "${NOFDB_ROOT}/src/storage/kv_latency_trace/src/request_trace.cc"
         "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/env_latency_monitor.cc"
         "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/instrumented_env.cc")
 endif()
@@ -324,11 +325,13 @@ if(YCSB_DIRECT_ROCKSDB_BACKEND)
     target_include_directories(ycsb
         PRIVATE
             "${YCSB_DIRECT_ROCKSDB_INCLUDE_DIR}"
+            "${NOFDB_ROOT}/src/storage/kv_latency_trace/include"
             "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/include")
     if(YCSB_DIRECT_ROCKSDB_NO_RTTI)
         set_source_files_properties(
             "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/env_latency_monitor.cc"
             "${NOFDB_ROOT}/src/storage/rocksdb_env_monitor/src/instrumented_env.cc"
+            "${NOFDB_ROOT}/src/storage/kv_latency_trace/src/request_trace.cc"
             PROPERTIES COMPILE_OPTIONS "-fno-rtti")
     endif()
 endif()
@@ -339,6 +342,7 @@ if(YCSB_BLOBFS_ROCKSDB_BACKEND)
     target_include_directories(ycsb
         PRIVATE
             "${NOFDB_ROOT}"
+            "${NOFDB_ROOT}/src/storage/kv_latency_trace/include"
             "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/include"
             "${NOFDB_ROOT}/src/storage/replicated_bdev/include"
             "${NOFDB_ROOT}/src/storage/replicated_bdev/src/spdk"
@@ -349,6 +353,7 @@ if(YCSB_BLOBFS_ROCKSDB_BACKEND)
             "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
             "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
             "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
+            "${NOFDB_ROOT}/src/storage/kv_latency_trace/src/request_trace.cc"
             "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc"
             PROPERTIES COMPILE_OPTIONS "-fno-rtti")
     endif()
@@ -459,6 +464,7 @@ if(YCSB_NOFDB_LOCAL_OWNER)
     add_executable(ycsb_nofdb_local_owner
         ycsb_nofdb_local_owner.cc
         db/merged_backends/local_owner_nofdb/local_owner_nofdb_db.cc
+        "${NOFDB_ROOT}/src/storage/kv_latency_trace/src/request_trace.cc"
         core/core_workload.cc
         core/twitter_trace_workload.cc
         core/histogram.cc
@@ -466,6 +472,7 @@ if(YCSB_NOFDB_LOCAL_OWNER)
     )
     target_include_directories(ycsb_nofdb_local_owner PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${NOFDB_ROOT}/src/storage/kv_latency_trace/include"
         "${NOFDB_ROOT}/deps/rocksdb-nofdb/include"
         "${NOFDB_ROOT}/deps/rocksdb-nofdb"
         ${SPDK_INCLUDE_DIRS}

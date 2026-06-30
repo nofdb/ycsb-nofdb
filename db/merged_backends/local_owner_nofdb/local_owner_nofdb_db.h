@@ -47,12 +47,15 @@ class LocalOwnerNoFDB {
 
     ROCKSDB_NAMESPACE::Status ResetForPut(uint64_t owner,
                                           const std::string* key,
-                                          const std::string* value);
+                                          const std::string* value,
+                                          bool enable_trace = false);
     ROCKSDB_NAMESPACE::Status ResetForDelete(uint64_t owner,
-                                             const std::string* key);
+                                             const std::string* key,
+                                             bool enable_trace = false);
     ROCKSDB_NAMESPACE::Status ResetForGet(uint64_t owner,
                                           const std::string* key,
-                                          std::string* value);
+                                          std::string* value,
+                                          bool enable_trace = false);
     void MarkSubmitted();
     void Complete(const ROCKSDB_NAMESPACE::Status& status);
     void ReapCompleted();
@@ -67,6 +70,7 @@ class LocalOwnerNoFDB {
     const std::string* key = nullptr;
     const std::string* value = nullptr;
     std::string* read_value = nullptr;
+    bool trace_enabled = false;
     ROCKSDB_NAMESPACE::Status status;
     ROCKSDB_NAMESPACE::NoFDBOwnerRuntimeTicket runtime;
   };
@@ -95,10 +99,12 @@ class LocalOwnerNoFDB {
 
   ROCKSDB_NAMESPACE::Status SubmitPut(const std::string& key,
                                       const std::string& value,
-                                      uint64_t thread_id, WriteTicket* ticket);
+                                      uint64_t thread_id, WriteTicket* ticket,
+                                      bool enable_trace = false);
   ROCKSDB_NAMESPACE::Status SubmitDelete(const std::string& key,
                                          uint64_t thread_id,
-                                         WriteTicket* ticket);
+                                         WriteTicket* ticket,
+                                         bool enable_trace = false);
   ROCKSDB_NAMESPACE::Status CheckWrite(WriteTicket* ticket, bool* ready);
   ROCKSDB_NAMESPACE::Status WaitWrite(WriteTicket* ticket);
   void ReapWrite(WriteTicket* ticket);
@@ -106,7 +112,8 @@ class LocalOwnerNoFDB {
 
   ROCKSDB_NAMESPACE::Status SubmitRead(const std::string& key,
                                        uint64_t thread_id, std::string* value,
-                                       ReadTicket* ticket);
+                                       ReadTicket* ticket,
+                                       bool enable_trace = false);
   ROCKSDB_NAMESPACE::Status CheckRead(ReadTicket* ticket, bool* ready);
   ROCKSDB_NAMESPACE::Status WaitRead(ReadTicket* ticket);
   void ReapRead(ReadTicket* ticket);

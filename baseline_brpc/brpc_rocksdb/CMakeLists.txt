@@ -130,12 +130,14 @@ if(BRPC_ROCKSDB_BLOBFS_BACKEND)
         "${BRPC_ROCKSDB_SPDK_SYSLIBS_RAW}")
 
     list(APPEND BRPC_ROCKSDB_EXTRA_SOURCES
+        "${NOFDB_ROOT}/src/storage/kv_latency_trace/src/request_trace.cc"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
         "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc")
     list(APPEND BRPC_ROCKSDB_EXTRA_INCLUDE_DIRS
         "${NOFDB_ROOT}"
+        "${NOFDB_ROOT}/src/storage/kv_latency_trace/include"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/include"
         "${NOFDB_ROOT}/src/storage/replicated_bdev/include"
         "${NOFDB_ROOT}/src/storage/replicated_bdev/src/spdk"
@@ -231,6 +233,7 @@ if(BRPC_ROCKSDB_BLOBFS_BACKEND)
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_env_monitor.cc"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/blobfs_instrumented_env.cc"
         "${NOFDB_ROOT}/src/storage/blobfs_rocksdb/src/rocksdb_blobfs_env.cc"
+        "${NOFDB_ROOT}/src/storage/kv_latency_trace/src/request_trace.cc"
         "${NOFDB_SPDK_ROOT}/lib/rocksdb/env_spdk.cc"
         PROPERTIES COMPILE_OPTIONS "-fno-rtti")
   endif()
