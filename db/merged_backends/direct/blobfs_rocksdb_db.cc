@@ -295,7 +295,6 @@ BlobfsRocksDB::BlobfsRocksDB(const utils::Properties& props)
           GetBool(props, "rocksdb_prefill_flush_on_close", false)),
       prefill_compact_on_close_(
           GetBool(props, "rocksdb_prefill_compact_on_close", false)) {
-  std::filesystem::create_directories(db_path_);
   trace_recorder_ =
       BuildTraceRecorder(props, props.GetProperty("dbname", "blobfs_rocksdb"));
 
