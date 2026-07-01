@@ -669,7 +669,16 @@ int FullNoFDB::NativeGet(FullNoFDBThreadContext* ctx, const std::string& key,
     }
     return StatusToYcsbCode(status);
   }
-  return WaitNativeTicket(ctx, ticket, value, timing);
+  const int code = WaitNativeTicket(ctx, ticket, value, timing);
+  if (code != DB::kOK && fail_fast_) {
+    const uint64_t key_hash = StableKeyHash(key);
+    const size_t owner =
+        endpoints_.empty() ? 0 : static_cast<size_t>(key_hash % endpoints_.size());
+    std::cerr << "NoFDB full backend native get detail: key=" << key
+              << " key_hash=" << key_hash << " owner=" << owner
+              << " endpoint_count=" << endpoints_.size() << std::endl;
+  }
+  return code;
 }
 
 int FullNoFDB::NativeDelete(FullNoFDBThreadContext* ctx,
