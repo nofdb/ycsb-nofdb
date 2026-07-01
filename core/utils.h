@@ -10,6 +10,7 @@
 #define YCSB_C_UTILS_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <random>
@@ -44,9 +45,19 @@ inline uint64_t FNVHash64(uint64_t val) {
 
 inline uint64_t Hash(uint64_t val) { return FNVHash64(val); }
 
+inline uint64_t RandomThreadSeed() {
+  static std::atomic<uint64_t> seed_counter{0};
+  const uint64_t seq = seed_counter.fetch_add(1, std::memory_order_relaxed);
+  return 0x9e3779b97f4a7c15ULL ^ (seq * 0xbf58476d1ce4e5b9ULL);
+}
+
 inline double RandomDouble(double min = 0.0, double max = 1.0) {
-  static std::default_random_engine generator;
-  static std::uniform_real_distribution<double> uniform(min, max);
+  thread_local std::mt19937_64 generator(RandomThreadSeed());
+  if (min == 0.0 && max == 1.0) {
+    thread_local std::uniform_real_distribution<double> uniform01(0.0, 1.0);
+    return uniform01(generator);
+  }
+  std::uniform_real_distribution<double> uniform(min, max);
   return uniform(generator);
 }
 
