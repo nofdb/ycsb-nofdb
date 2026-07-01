@@ -65,7 +65,9 @@ inline double RandomDouble(double min = 0.0, double max = 1.0) {
 /// Returns an ASCII code that can be printed to desplay
 ///
 inline char RandomPrintChar() {
-  return rand() % 94 + 33;
+  thread_local std::mt19937_64 generator(RandomThreadSeed());
+  thread_local std::uniform_int_distribution<int> printable_ascii(33, 126);
+  return static_cast<char>(printable_ascii(generator));
 }
 
 class Exception : public std::exception {
