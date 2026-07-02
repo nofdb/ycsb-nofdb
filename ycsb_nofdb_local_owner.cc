@@ -1287,7 +1287,14 @@ void WriteNoFDBRecoveryOpenTSV(const std::string& path,
   out << "dbname\trecordcount\tfieldlength\tfieldcount\tforce_fresh\t"
       << "open_wall_us\topen_total_us\tinit_nof_us\tinit_db_us\t"
       << "wal_buffer_init_us\tfresh_reset_us\t"
-      << "version_manifest_recover_us\twal_replay_us\tbackground_flow_us\t"
+      << "version_manifest_recover_us\tmanifest_recover_us\t"
+      << "runtime_index_rebuild_foreground_us\t"
+      << "runtime_index_rebuild_submit_us\t"
+      << "runtime_index_rebuild_background_us\t"
+      << "runtime_index_rebuild_count\t"
+      << "runtime_index_rebuild_requested\t"
+      << "runtime_index_rebuild_done\t"
+      << "wal_replay_us\tbackground_flow_us\t"
       << "recover_total_us\n";
   out << props.GetProperty("dbname", "nofdb_local_owner") << '\t'
       << props.GetProperty("recordcount", "") << '\t'
@@ -1301,6 +1308,13 @@ void WriteNoFDBRecoveryOpenTSV(const std::string& path,
       << stats.wal_buffer_init_us << '\t'
       << stats.fresh_reset_us << '\t'
       << stats.version_manifest_recover_us << '\t'
+      << stats.manifest_recover_us << '\t'
+      << stats.runtime_index_rebuild_foreground_us << '\t'
+      << stats.runtime_index_rebuild_submit_us << '\t'
+      << stats.runtime_index_rebuild_background_us << '\t'
+      << stats.runtime_index_rebuild_count << '\t'
+      << (stats.runtime_index_rebuild_requested ? "true" : "false") << '\t'
+      << (stats.runtime_index_rebuild_done ? "true" : "false") << '\t'
       << stats.wal_replay_us << '\t'
       << stats.background_flow_us << '\t'
       << stats.recover_total_us << '\n';
