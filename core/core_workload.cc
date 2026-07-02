@@ -157,7 +157,9 @@ void CoreWorkload::Init(const utils::Properties &p) {
     int new_keys = (int)(op_count * insert_proportion * 2); // a fudge factor
     double zipfian_constant = std::stod(p.GetProperty(
         ZIPFIAN_CONSTANT_PROPERTY, ZIPFIAN_CONSTANT_DEFAULT));
-    key_chooser_ = new ScrambledZipfianGenerator(record_count_ + new_keys,
+    const uint64_t zipfian_item_count =
+        static_cast<uint64_t>(record_count_) + static_cast<uint64_t>(new_keys);
+    key_chooser_ = new ScrambledZipfianGenerator(0, zipfian_item_count - 1,
                                                  zipfian_constant);
     
   } else if (request_dist == "latest") {
