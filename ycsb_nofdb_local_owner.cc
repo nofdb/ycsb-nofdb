@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -107,6 +108,7 @@ void UsageMessage(const char* command) {
             << "  -nofdb_whoami n\n"
             << "  -nofdb_db_path path\n"
             << "  -nofdb_force_fresh true|false\n"
+            << "  -nofdb_recovery_open_export path\n"
             << "  -nofdb_owner_core_ids comma-separated-cores\n"
             << "  -nofdb_require_owner_affinity true|false\n"
             << "  -eval09_batch_manifest path\n"
@@ -288,6 +290,9 @@ std::string ParseCommandLine(int argc, const char* argv[],
     } else if (arg == "-nofdb_force_fresh") {
       props->SetProperty("nofdb_force_fresh",
                          RequireValue(argc, argv, &argindex));
+    } else if (arg == "-nofdb_recovery_open_export") {
+      props->SetProperty("nofdb_recovery_open_export",
+                         RequireValue(argc, argv, &argindex));
     } else if (arg == "-nofdb_owner_core_ids") {
       props->SetProperty("nofdb_owner_core_ids",
                          RequireValue(argc, argv, &argindex));
@@ -466,7 +471,7 @@ void RecordEval09WriteTrace(const AsyncWriteSlot& slot, size_t thread_id,
   if (!slot.trace_sampled || !g_eval09_trace_recorder) {
     return;
   }
-  const auto& trace = slot.ticket.request.runtime.write_trace();
+  const auto& trace = slot.ticket.request.CompletedWriteTrace();
   g_eval09_trace_recorder->RecordSynthetic(
       kv_latency_trace::OperationType::kInsert, thread_id, slot.trace_op_id,
       slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
@@ -478,7 +483,7 @@ void RecordEval09ReadTrace(const AsyncReadSlot& slot, size_t thread_id,
   if (!slot.trace_sampled || !g_eval09_trace_recorder) {
     return;
   }
-  const auto& trace = slot.ticket.request.runtime.read_trace();
+  const auto& trace = slot.ticket.request.CompletedReadTrace();
   g_eval09_trace_recorder->RecordSynthetic(
       kv_latency_trace::OperationType::kRead, thread_id, slot.trace_op_id,
       slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
@@ -490,7 +495,7 @@ void RecordEval09RunWriteTrace(const AsyncRunSlot& slot, size_t thread_id,
   if (!slot.trace_sampled || !g_eval09_trace_recorder) {
     return;
   }
-  const auto& trace = slot.write_ticket.request.runtime.write_trace();
+  const auto& trace = slot.write_ticket.request.CompletedWriteTrace();
   g_eval09_trace_recorder->RecordSynthetic(
       kv_latency_trace::OperationType::kInsert, thread_id, slot.trace_op_id,
       slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
@@ -502,7 +507,7 @@ void RecordEval09RunReadTrace(const AsyncRunSlot& slot, size_t thread_id,
   if (!slot.trace_sampled || !g_eval09_trace_recorder) {
     return;
   }
-  const auto& trace = slot.read_ticket.request.runtime.read_trace();
+  const auto& trace = slot.read_ticket.request.CompletedReadTrace();
   g_eval09_trace_recorder->RecordSynthetic(
       kv_latency_trace::OperationType::kRead, thread_id, slot.trace_op_id,
       slot.trace_start_ns, kv_latency_trace::NowNs(), ok,
@@ -1262,6 +1267,45 @@ void WriteIOEngineBreakdownCSV(const std::string& path, const char* phase,
 }
 #endif
 
+void WriteNoFDBRecoveryOpenTSV(const std::string& path,
+                               const utils::Properties& props,
+                               const ycsbc::LocalOwnerNoFDB& db) {
+  if (path.empty()) {
+    return;
+  }
+  const std::filesystem::path output_path(path);
+  if (!output_path.parent_path().empty()) {
+    std::filesystem::create_directories(output_path.parent_path());
+  }
+  std::ofstream out(path, std::ios::out | std::ios::trunc);
+  if (!out) {
+    throw std::runtime_error("Cannot open NoFDB recovery open export file: " +
+                             path);
+  }
+  const ROCKSDB_NAMESPACE::NoFDBRecoveryOpenStats stats =
+      db.GetRecoveryOpenStats();
+  out << "dbname\trecordcount\tfieldlength\tfieldcount\tforce_fresh\t"
+      << "open_wall_us\topen_total_us\tinit_nof_us\tinit_db_us\t"
+      << "wal_buffer_init_us\tfresh_reset_us\t"
+      << "version_manifest_recover_us\twal_replay_us\tbackground_flow_us\t"
+      << "recover_total_us\n";
+  out << props.GetProperty("dbname", "nofdb_local_owner") << '\t'
+      << props.GetProperty("recordcount", "") << '\t'
+      << props.GetProperty("fieldlength", "") << '\t'
+      << props.GetProperty("fieldcount", "") << '\t'
+      << (stats.force_fresh ? "true" : "false") << '\t'
+      << db.OpenWallMicros() << '\t'
+      << stats.open_total_us << '\t'
+      << stats.init_nof_us << '\t'
+      << stats.init_db_us << '\t'
+      << stats.wal_buffer_init_us << '\t'
+      << stats.fresh_reset_us << '\t'
+      << stats.version_manifest_recover_us << '\t'
+      << stats.wal_replay_us << '\t'
+      << stats.background_flow_us << '\t'
+      << stats.recover_total_us << '\n';
+}
+
 bool HasUnsupportedScanWorkload(const utils::Properties& props) {
   const double scan = std::stod(props.GetProperty(
       ycsbc::CoreWorkload::SCAN_PROPORTION_PROPERTY,
@@ -1670,6 +1714,13 @@ int main(int argc, const char* argv[]) {
                              nofdb_memtable_target_size_bytes,
                              owner_core_ids, require_owner_affinity,
                              sync_writes);
+  try {
+    WriteNoFDBRecoveryOpenTSV(
+        props.GetProperty("nofdb_recovery_open_export", ""), props, db);
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << std::endl;
+    return EXIT_FAILURE;
+  }
   props.SetProperty("nofdb_routing_mode", db.RoutingModeName());
   props.SetProperty("nofdb_route_hash", db.RouteHashName());
   props.SetProperty("nofdb_owner_count", std::to_string(db.OwnerCount()));

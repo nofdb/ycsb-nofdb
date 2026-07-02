@@ -2,6 +2,7 @@
 
 #ifdef YCSB_NOFDB_LOCAL_OWNER
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -19,6 +20,13 @@ namespace {
 
 ROCKSDB_NAMESPACE::Status InvalidTicket(const char* message) {
   return ROCKSDB_NAMESPACE::Status::InvalidArgument(message);
+}
+
+uint64_t ElapsedMicros(std::chrono::steady_clock::time_point start,
+                       std::chrono::steady_clock::time_point end) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+          .count());
 }
 
 }  // namespace
@@ -41,6 +49,8 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForPut(
   value = request_value;
   read_value = nullptr;
   trace_enabled = enable_trace;
+  completed_write_trace.Reset();
+  completed_read_trace.Reset();
   status = ROCKSDB_NAMESPACE::Status::OK();
   return status;
 }
@@ -62,6 +72,8 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForDelete(
   value = nullptr;
   read_value = nullptr;
   trace_enabled = enable_trace;
+  completed_write_trace.Reset();
+  completed_read_trace.Reset();
   status = ROCKSDB_NAMESPACE::Status::OK();
   return status;
 }
@@ -84,12 +96,31 @@ ROCKSDB_NAMESPACE::Status LocalOwnerNoFDB::LocalOwnerRequest::ResetForGet(
   value = nullptr;
   read_value = result_value;
   trace_enabled = enable_trace;
+  completed_write_trace.Reset();
+  completed_read_trace.Reset();
   status = ROCKSDB_NAMESPACE::Status::OK();
   return status;
 }
 
 void LocalOwnerNoFDB::LocalOwnerRequest::MarkSubmitted() {
   state.store(kSubmitted, std::memory_order_release);
+}
+
+void LocalOwnerNoFDB::LocalOwnerRequest::CaptureCompletedTrace() {
+  completed_write_trace.Reset();
+  completed_read_trace.Reset();
+  if (!trace_enabled) {
+    return;
+  }
+  switch (op) {
+    case Op::kPut:
+    case Op::kDelete:
+      completed_write_trace = runtime.write_trace();
+      break;
+    case Op::kGet:
+      completed_read_trace = runtime.read_trace();
+      break;
+  }
 }
 
 void LocalOwnerNoFDB::LocalOwnerRequest::Complete(
@@ -108,6 +139,8 @@ void LocalOwnerNoFDB::LocalOwnerRequest::ReapCompleted() {
   value = nullptr;
   read_value = nullptr;
   trace_enabled = false;
+  completed_write_trace.Reset();
+  completed_read_trace.Reset();
   status = ROCKSDB_NAMESPACE::Status::OK();
   state.store(kEmpty, std::memory_order_release);
 }
@@ -157,8 +190,11 @@ LocalOwnerNoFDB::LocalOwnerNoFDB(
     cf_options.write_buffer_size = memtable_target_size_bytes;
   }
   ROCKSDB_NAMESPACE::Options options(db_options, cf_options);
+  const auto open_begin = std::chrono::steady_clock::now();
   ROCKSDB_NAMESPACE::Status open_status =
       ROCKSDB_NAMESPACE::DB::Open(options, db_path, &db_);
+  db_open_wall_us_ =
+      ElapsedMicros(open_begin, std::chrono::steady_clock::now());
   if (!open_status.ok()) {
     std::cerr << "Can't open local owner NoFDB: " << open_status.ToString()
               << std::endl;
@@ -382,6 +418,7 @@ bool LocalOwnerNoFDB::CompleteOutstanding(OwnerState* owner) {
       ++iter;
       continue;
     }
+    request->CaptureCompletedTrace();
     nofdb_->ReapOwnerRuntime(&request->runtime);
     request->Complete(status);
     iter = owner->outstanding.erase(iter);
@@ -558,6 +595,14 @@ LocalOwnerNoFDB::GetWriteByteStatsForExport() {
 NoFIOEngineBreakdownStats LocalOwnerNoFDB::GetIOEngineBreakdownStatsForExport(
     bool reset) {
   return nofdb_->GetIOEngineBreakdownStatsForExport(reset);
+}
+
+ROCKSDB_NAMESPACE::NoFDBRecoveryOpenStats
+LocalOwnerNoFDB::GetRecoveryOpenStats() const {
+  if (nofdb_ == nullptr) {
+    return ROCKSDB_NAMESPACE::NoFDBRecoveryOpenStats();
+  }
+  return nofdb_->GetRecoveryOpenStats();
 }
 
 }  // namespace ycsbc

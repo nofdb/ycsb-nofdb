@@ -57,11 +57,20 @@ class LocalOwnerNoFDB {
                                           std::string* value,
                                           bool enable_trace = false);
     void MarkSubmitted();
+    void CaptureCompletedTrace();
     void Complete(const ROCKSDB_NAMESPACE::Status& status);
     void ReapCompleted();
 
     bool Completed() const {
       return state.load(std::memory_order_acquire) == kCompleted;
+    }
+    const ROCKSDB_NAMESPACE::NoFDBForegroundWriteTrace& CompletedWriteTrace()
+        const {
+      return completed_write_trace;
+    }
+    const ROCKSDB_NAMESPACE::NoFDBForegroundReadTrace& CompletedReadTrace()
+        const {
+      return completed_read_trace;
     }
 
     std::atomic<uint8_t> state{kEmpty};
@@ -73,6 +82,8 @@ class LocalOwnerNoFDB {
     bool trace_enabled = false;
     ROCKSDB_NAMESPACE::Status status;
     ROCKSDB_NAMESPACE::NoFDBOwnerRuntimeTicket runtime;
+    ROCKSDB_NAMESPACE::NoFDBForegroundWriteTrace completed_write_trace;
+    ROCKSDB_NAMESPACE::NoFDBForegroundReadTrace completed_read_trace;
   };
 
   struct WriteTicket {
@@ -121,6 +132,8 @@ class LocalOwnerNoFDB {
   ROCKSDB_NAMESPACE::NoFDBForegroundReadStats GetReadStats() const;
   ROCKSDB_NAMESPACE::NoFDBWriteByteStats GetWriteByteStatsForExport();
   NoFIOEngineBreakdownStats GetIOEngineBreakdownStatsForExport(bool reset);
+  ROCKSDB_NAMESPACE::NoFDBRecoveryOpenStats GetRecoveryOpenStats() const;
+  uint64_t OpenWallMicros() const { return db_open_wall_us_; }
   uint64_t RouteOwnerForKey(const std::string& key) const;
   uint64_t OwnerCount() const { return owner_count_; }
   const std::vector<int>& OwnerCoreIds() const { return owner_core_ids_; }
@@ -151,6 +164,7 @@ class LocalOwnerNoFDB {
 
   ROCKSDB_NAMESPACE::DB* db_ = nullptr;
   ROCKSDB_NAMESPACE::NoFDBImpl* nofdb_ = nullptr;
+  uint64_t db_open_wall_us_ = 0;
   uint64_t owner_count_ = 0;
   std::vector<int> owner_core_ids_;
   bool require_owner_affinity_ = false;
