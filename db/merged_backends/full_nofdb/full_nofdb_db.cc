@@ -19,6 +19,7 @@
 #endif
 
 #include "db.pb.h"
+#include "nofdb_owner_routing.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
@@ -802,7 +803,130 @@ int FullNoFDB::Delete(const std::string& table, const std::string& key) {
 }
 
 int FullNoFDB::Special(const std::string& command) {
-  (void)command;
+  if (command == "PAUSE") {
+    const std::string stats_file =
+        props_.GetProperty("nofdb_full_read_cache_stats_file");
+    if (!stats_file.empty()) {
+      std::vector<std::string> responses;
+      const int rc = NativeControlAll("SNAPSHOT_READ_CACHE_STATS", &responses);
+      if (rc != DB::kOK) {
+        return rc;
+      }
+      return WriteReadCacheStats(stats_file, responses);
+    }
+    return DB::kOK;
+  }
+  if (command == "STOP" || command == "CHECK") {
+    return DB::kOK;
+  }
+  if (command.empty()) {
+    return DB::kOK;
+  }
+  size_t start = 0;
+  while (start <= command.size()) {
+    const size_t end = command.find(';', start);
+    const std::string item =
+        TrimCopy(command.substr(start, end == std::string::npos
+                                         ? std::string::npos
+                                         : end - start));
+    if (!item.empty()) {
+      std::vector<std::string> responses;
+      const int rc = NativeControlAll(item, &responses);
+      if (rc != DB::kOK) {
+        return rc;
+      }
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return DB::kOK;
+}
+
+bool FullNoFDB::RouteKeyToHandler(const std::string& table,
+                                  const std::string& key,
+                                  size_t* handler_id) const {
+  (void)table;
+  if (handler_id == nullptr || endpoints_.empty()) {
+    return false;
+  }
+  *handler_id = static_cast<size_t>(
+      nofdb_rpc::StableNoFDBOwnerHashBytes(key.data(), key.size()) %
+      endpoints_.size());
+  return true;
+}
+
+size_t FullNoFDB::HandlerCount() const { return endpoints_.size(); }
+
+int FullNoFDB::NativeControlToEndpoint(FullNoFDBThreadContext* ctx,
+                                       size_t endpoint,
+                                       const std::string& command,
+                                       std::string* response) {
+  if (ctx == nullptr) {
+    return DB::kErrorConflict;
+  }
+  ConnectThreadContext(ctx);
+  if (!ctx->connect_ok || ctx->native_client == nullptr) {
+    return DB::kErrorConflict;
+  }
+  nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
+  ROCKSDB_NAMESPACE::Status status = ctx->native_client->SubmitControlToEndpoint(
+      endpoint, ROCKSDB_NAMESPACE::Slice(command), &ticket);
+  if (!status.ok()) {
+    return StatusToYcsbCode(status);
+  }
+  NoFDBRpcTiming timing;
+  const int rc = WaitNativeTicket(ctx, ticket, response, &timing);
+  return rc;
+}
+
+int FullNoFDB::NativeControlAll(const std::string& command,
+                                std::vector<std::string>* responses) {
+  if (transport_ == Transport::kTcpBaiduStdLegacy) {
+    return DB::kOK;
+  }
+  Init();
+  FullNoFDBThreadContext* ctx = GetThreadContext();
+  if (responses != nullptr) {
+    responses->clear();
+    responses->reserve(endpoints_.size());
+  }
+  for (size_t endpoint = 0; endpoint < endpoints_.size(); ++endpoint) {
+    std::string response;
+    const int rc = NativeControlToEndpoint(ctx, endpoint, command, &response);
+    if (rc != DB::kOK) {
+      return rc;
+    }
+    if (responses != nullptr) {
+      responses->push_back(std::move(response));
+    }
+  }
+  return DB::kOK;
+}
+
+int FullNoFDB::WriteReadCacheStats(
+    const std::string& path, const std::vector<std::string>& responses) const {
+  std::ofstream out(path);
+  if (!out) {
+    std::cerr << "Cannot open NoFDB read cache stats file: " << path
+              << std::endl;
+    return DB::kErrorConflict;
+  }
+  out << "handler_id\tlookup\thit\tmiss\tread_insert\tput_update_hit\t"
+         "put_update_miss_noop\trecent_write_insert\trecent_write_hit\t"
+         "recent_write_promote\tput_stale_ignored\tinvalidate\tevict\t"
+         "read_partition_evict\trecent_write_partition_evict\tentries\t"
+         "read_partition_entries\trecent_write_partition_entries\n";
+  for (size_t i = 0; i < responses.size(); ++i) {
+    if (responses[i].empty()) {
+      continue;
+    }
+    out << responses[i];
+    if (responses[i].back() != '\n') {
+      out << '\n';
+    }
+  }
   return DB::kOK;
 }
 

@@ -20,6 +20,9 @@ class Histogram {
   std::string ToString() const;
   void WriteCsv(std::ostream& out, const std::string& phase,
                 const std::string& operation) const;
+  double Count() const { return num_; }
+  double AverageValue() const { return Average(); }
+  double PercentileValue(double p) const { return Percentile(p); }
 
  private:
   enum { kNumBuckets = 154 };

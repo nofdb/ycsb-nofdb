@@ -39,6 +39,9 @@ class FullNoFDB : public DB {
              std::vector<KVPair>& values) override;
   int Delete(const std::string& table, const std::string& key) override;
   int Special(const std::string& command) override;
+  bool RouteKeyToHandler(const std::string& table, const std::string& key,
+                         size_t* handler_id) const override;
+  size_t HandlerCount() const override;
 
  private:
   enum class Transport {
@@ -81,6 +84,13 @@ class FullNoFDB : public DB {
   int WaitNativeTicket(FullNoFDBThreadContext* ctx,
                        nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket,
                        std::string* value, NoFDBRpcTiming* timing);
+  int NativeControlToEndpoint(FullNoFDBThreadContext* ctx, size_t endpoint,
+                              const std::string& command,
+                              std::string* response);
+  int NativeControlAll(const std::string& command,
+                       std::vector<std::string>* responses);
+  int WriteReadCacheStats(const std::string& path,
+                          const std::vector<std::string>& responses) const;
   void InitLatencyBreakdown(const utils::Properties& props);
   int HandleStatus(const char* op, int code) const;
   const char* TransportLabel() const;

@@ -23,6 +23,12 @@ class Client {
   
   virtual bool DoInsert(const size_t thread_id);
   virtual bool DoTransaction(Operation &op, const size_t thread_id);
+  const std::string& last_transaction_table() const {
+    return last_transaction_table_;
+  }
+  const std::string& last_transaction_key() const {
+    return last_transaction_key_;
+  }
   
   virtual ~Client() { }
   
@@ -36,6 +42,8 @@ class Client {
   
   DB &db_;
   CoreWorkload *workload_;
+  std::string last_transaction_table_;
+  std::string last_transaction_key_;
 };
 
 inline bool Client::DoInsert(const size_t thread_id) {
@@ -89,6 +97,8 @@ inline int Client::TransactionRead(size_t thread_id) {
   TwitterTraceWorkload* t_wl = static_cast<TwitterTraceWorkload*>(workload_);
   const std::string &table = t_wl->NextTable();
   const std::string &key = t_wl->NextTransactionKey(thread_id);
+  last_transaction_table_ = table;
+  last_transaction_key_ = key;
   std::vector<DB::KVPair> result;
   if (!t_wl->read_all_fields()) {
     std::vector<std::string> fields;
@@ -100,6 +110,8 @@ inline int Client::TransactionRead(size_t thread_id) {
 #else
   const std::string &table = workload_->NextTable();
   const std::string &key = workload_->NextTransactionKey();
+  last_transaction_table_ = table;
+  last_transaction_key_ = key;
   std::vector<DB::KVPair> result;
   if (!workload_->read_all_fields()) {
     std::vector<std::string> fields;

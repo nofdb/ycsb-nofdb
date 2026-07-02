@@ -33,11 +33,65 @@ using namespace std;
 
 static std::string g_export_file;
 static std::string g_histogram_export_file;
+static std::string g_handler_latency_export_file;
 
 void UsageMessage(const char *command);
 bool StrStartWith(const char *str, const char *pre);
 string ParseCommandLine(int argc, const char *argv[], utils::Properties &props);
 bool ParseBoolProperty(const utils::Properties &props, const std::string &key, bool default_value);
+
+struct HandlerLatencyStats {
+  std::vector<Histogram> histograms;
+
+  explicit HandlerLatencyStats(size_t handler_count = 0)
+      : histograms(handler_count) {
+    for (Histogram& hist : histograms) {
+      hist.Clear();
+    }
+  }
+};
+
+void WriteHandlerLatencyTsv(
+    const std::string& path, const std::vector<HandlerLatencyStats>& stats,
+    const Histogram& overall_read_hist) {
+  if (path.empty()) {
+    return;
+  }
+  size_t handler_count = 0;
+  for (const auto& entry : stats) {
+    handler_count = std::max(handler_count, entry.histograms.size());
+  }
+  std::vector<Histogram> merged(handler_count);
+  for (Histogram& hist : merged) {
+    hist.Clear();
+  }
+  for (const auto& entry : stats) {
+    for (size_t handler = 0; handler < entry.histograms.size(); ++handler) {
+      merged[handler].Merge(entry.histograms[handler]);
+    }
+  }
+
+  std::ofstream fout(path);
+  if (!fout) {
+    std::cerr << "Cannot open handler latency export file: " << path
+              << std::endl;
+    exit(EXIT_FAILURE);
+  }
+  fout << "phase\toperation\thandler_id\trequests\trequest_share\t"
+          "avg_latency_us\tp99_latency_us\n";
+  const double total = overall_read_hist.Count();
+  fout << "run\tread\toverall\t" << static_cast<uint64_t>(total)
+       << "\t1\t" << overall_read_hist.AverageValue() << "\t"
+       << overall_read_hist.PercentileValue(99.0) << "\n";
+  for (size_t handler = 0; handler < merged.size(); ++handler) {
+    const double count = merged[handler].Count();
+    const double share = total > 0.0 ? count / total : 0.0;
+    fout << "run\tread\t" << handler << "\t"
+         << static_cast<uint64_t>(count) << "\t" << share << "\t"
+         << merged[handler].AverageValue() << "\t"
+         << merged[handler].PercentileValue(99.0) << "\n";
+  }
+}
 
 void WriteHistogramCsv(const std::string& phase, const std::string& operation,
                        const Histogram& hist, bool append) {
@@ -83,7 +137,8 @@ void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_record
 
 size_t DelegateClient(ycsbc::DB *db, ycsbc::CoreWorkload *wl, const size_t num_ops,
     bool is_loading, shared_ptr<Histogram> hist,shared_ptr<Histogram> hist_read, shared_ptr<Histogram> hist_write, 
-    shared_ptr<atomic<int>> qps_record, size_t thread_id) {
+    shared_ptr<atomic<int>> qps_record, size_t thread_id,
+    shared_ptr<HandlerLatencyStats> handler_stats) {
   db->Init();
   ycsbc::Client client(*db, wl);
   size_t oks = 0;
@@ -104,6 +159,15 @@ size_t DelegateClient(ycsbc::DB *db, ycsbc::CoreWorkload *wl, const size_t num_o
       {
         case ycsbc::READ:
           hist_read->Add(duration);
+          if (handler_stats) {
+            size_t handler_id = 0;
+            if (db->RouteKeyToHandler(client.last_transaction_table(),
+                                      client.last_transaction_key(),
+                                      &handler_id) &&
+                handler_id < handler_stats->histograms.size()) {
+              handler_stats->histograms[handler_id].Add(duration);
+            }
+          }
           break;
         case ycsbc::UPDATE:
         case ycsbc::INSERT:
@@ -127,7 +191,7 @@ size_t DelegateClientForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
     const std::chrono::steady_clock::time_point deadline,
     shared_ptr<Histogram> hist, shared_ptr<Histogram> hist_read,
     shared_ptr<Histogram> hist_write, shared_ptr<atomic<int>> qps_record,
-    size_t thread_id) {
+    size_t thread_id, shared_ptr<HandlerLatencyStats> handler_stats) {
   db->Init();
   ycsbc::Client client(*db, wl);
   size_t oks = 0;
@@ -144,6 +208,15 @@ size_t DelegateClientForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
       {
         case ycsbc::READ:
           hist_read->Add(duration);
+          if (handler_stats) {
+            size_t handler_id = 0;
+            if (db->RouteKeyToHandler(client.last_transaction_table(),
+                                      client.last_transaction_key(),
+                                      &handler_id) &&
+                handler_id < handler_stats->histograms.size()) {
+              handler_stats->histograms[handler_id].Add(duration);
+            }
+          }
           break;
         case ycsbc::UPDATE:
         case ycsbc::INSERT:
@@ -243,10 +316,22 @@ int main(const int argc, const char *argv[]) {
   std::cout << "runtime_seconds: " << props.GetProperty("runtime_seconds", "0") << std::endl;
   std::cout << "phase_pause_seconds: " << phase_pause_seconds << std::endl;
   std::cout << "requestdistribution: " << props.GetProperty(ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY) << std::endl;
+  std::cout << "zipfianconstant: "
+            << props.GetProperty(ycsbc::CoreWorkload::ZIPFIAN_CONSTANT_PROPERTY,
+                                 ycsbc::CoreWorkload::ZIPFIAN_CONSTANT_DEFAULT)
+            << std::endl;
 #endif
 
   vector<shared_ptr<Histogram>> hists;
   vector<shared_ptr<atomic<int>>> qps_records;
+  if (g_handler_latency_export_file.empty()) {
+    g_handler_latency_export_file =
+        props.GetProperty("handler_latency_export_file");
+  }
+  if (g_handler_latency_export_file.empty()) {
+    g_handler_latency_export_file =
+        props.GetProperty("nofdb_full_handler_latency_file");
+  }
   const bool skip_load = ParseBoolProperty(props, "skip_load", false);
   const bool send_pause_after_run =
       ParseBoolProperty(props, "send_pause_after_run", false);
@@ -293,7 +378,7 @@ int main(const int argc, const char *argv[]) {
     } else {
       actual_ops.emplace_back(async(launch::async,
           DelegateClient, db, wl, total_ops / num_threads, true, hist, nullptr,
-          nullptr, qps_record, static_cast<size_t>(i)));
+          nullptr, qps_record, static_cast<size_t>(i), nullptr));
     }
   }
   assert(actual_ops.size() == (size_t)num_threads);
@@ -404,6 +489,21 @@ int main(const int argc, const char *argv[]) {
   }
   std::cout << "Starting performing transactions......" << std::endl << std::endl;
 
+  const std::string special_before_run =
+      props.GetProperty("nofdb_full_special_before_run");
+  if (!special_before_run.empty()) {
+    const int special_rc = db->Special(special_before_run);
+    if (special_rc != ycsbc::DB::kOK) {
+      std::cerr << "Special command before run failed, rc=" << special_rc
+                << " command=" << special_before_run << std::endl;
+#ifdef YCSB_USE_GLOG
+      google::ShutdownGoogleLogging();
+#endif
+      delete db;
+      return EXIT_FAILURE;
+    }
+  }
+
   // Peforms transactions
   hists.clear();
   actual_ops.clear();
@@ -418,6 +518,9 @@ int main(const int argc, const char *argv[]) {
 #endif
   vector<shared_ptr<Histogram>> hists_read;
   vector<shared_ptr<Histogram>> hists_write;
+  vector<shared_ptr<HandlerLatencyStats>> handler_stats;
+  const size_t handler_count =
+      g_handler_latency_export_file.empty() ? 0 : db->HandlerCount();
 
   qps_records.clear();
 #ifdef QPS_RECORD
@@ -440,14 +543,21 @@ int main(const int argc, const char *argv[]) {
     hist_write->Clear();
     hists_write.emplace_back(hist_write);
     qps_records.emplace_back(qps_record);
+    shared_ptr<HandlerLatencyStats> thread_handler_stats;
+    if (handler_count > 0) {
+      thread_handler_stats = make_shared<HandlerLatencyStats>(handler_count);
+      handler_stats.emplace_back(thread_handler_stats);
+    }
     if (runtime_seconds > 0) {
       actual_ops.emplace_back(async(launch::async,
           DelegateClientForDuration, db, wl, run_deadline, hist, hist_read,
-          hist_write, qps_record, static_cast<size_t>(i)));
+          hist_write, qps_record, static_cast<size_t>(i),
+          thread_handler_stats));
     } else {
       actual_ops.emplace_back(async(launch::async,
           DelegateClient, db, wl, total_ops / num_threads, false, hist,
-          hist_read, hist_write, qps_record, static_cast<size_t>(i)));
+          hist_read, hist_write, qps_record, static_cast<size_t>(i),
+          thread_handler_stats));
     }
   }
   assert(actual_ops.size() == (size_t)num_threads);
@@ -478,6 +588,17 @@ int main(const int argc, const char *argv[]) {
   WriteHistogramCsv("run", "all", *hists[0], false);
   WriteHistogramCsv("run", "read", *hists_read[0], true);
   WriteHistogramCsv("run", "write", *hists_write[0], true);
+  if (!g_handler_latency_export_file.empty()) {
+    std::vector<HandlerLatencyStats> owned_stats;
+    owned_stats.reserve(handler_stats.size());
+    for (const auto& stats : handler_stats) {
+      if (stats) {
+        owned_stats.push_back(*stats);
+      }
+    }
+    WriteHandlerLatencyTsv(g_handler_latency_export_file, owned_stats,
+                           *hists_read[0]);
+  }
   // 如果开启了文件流
   if (g_export_file.size())
   {
@@ -523,6 +644,15 @@ int main(const int argc, const char *argv[]) {
     if (pause_rc != ycsbc::DB::kOK) {
       std::cerr << "Special Command: PAUSE after run failed, rc=" << pause_rc
                 << std::endl;
+      final_rc = EXIT_FAILURE;
+    }
+  }
+  if (!props.GetProperty("nofdb_full_read_cache_stats_file").empty() &&
+      !send_pause_after_run) {
+    const int pause_rc = db->Special("PAUSE");
+    if (pause_rc != ycsbc::DB::kOK) {
+      std::cerr << "Special Command: PAUSE for cache stats failed, rc="
+                << pause_rc << std::endl;
       final_rc = EXIT_FAILURE;
     }
   }
@@ -730,6 +860,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         g_histogram_export_file = argv[argindex];
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-handler_latency_export_file") == 0 ||
+             strcmp(argv[argindex], "-handler_latency_exportfile") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        g_handler_latency_export_file = argv[argindex];
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-phase_pause_seconds") == 0)
     {
         argindex++;
@@ -739,6 +881,17 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
             exit(0);
         }
         props.SetProperty("phase_pause_seconds", argv[argindex]);
+        argindex++;
+    }
+    else if (strcmp(argv[argindex], "-zipfianconstant") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("zipfianconstant", argv[argindex]);
         argindex++;
     }
     else if (strcmp(argv[argindex], "-eval09_trace_enabled") == 0 ||
@@ -889,9 +1042,11 @@ void UsageMessage(const char *command) {
   cout << "  -runtime_seconds: run transactions for n seconds when n > 0" << endl;
   cout << "  -phase_pause_seconds: wait n seconds between load and run stages (default: 10)" << endl;
   cout << "  -requestdistribution: specify the requestdistribution, cover the attribute in workload file" << endl;
+  cout << "  -zipfianconstant: specify theta for requestdistribution=zipfian" << endl;
   cout << "  -use_rdma: true or false for bRPC channel RDMA transport" << endl;
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
   cout << "  -histogram_export_file: machine-readable latency histogram CSV output file" << endl;
+  cout << "  -handler_latency_export_file: per-handler read latency TSV output file" << endl;
   cout << "  -eval09_trace_enabled: true or false; enable sampled KV/storage split trace" << endl;
   cout << "  -eval09_trace_samples_output: sampled request trace TSV output file" << endl;
   cout << "  -eval09_trace_summary_output: sampled trace summary TSV output file" << endl;

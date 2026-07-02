@@ -12,6 +12,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <cstddef>
 
 namespace ycsbc {
 
@@ -97,6 +98,17 @@ class DB {
   /// @param command The value of the command, "PAUSE" or "STOP".
   /// @return Zero on success, a non-zero error code on error.
   virtual int Special(const std::string &command) { return 0; }
+
+  virtual bool RouteKeyToHandler(const std::string &table,
+                                 const std::string &key,
+                                 size_t *handler_id) const {
+    (void)table;
+    (void)key;
+    (void)handler_id;
+    return false;
+  }
+
+  virtual size_t HandlerCount() const { return 0; }
 
 #ifdef RPC_REPLICA
   virtual size_t GetTotalRequests() { return 0; }
