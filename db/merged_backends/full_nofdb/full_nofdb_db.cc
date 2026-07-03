@@ -161,8 +161,6 @@ int StatusToYcsbCode(const ROCKSDB_NAMESPACE::Status& status) {
 FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
   transport_ = ParseTransport(props_);
   ParseEndpoints(props_);
-  native_options_ = BuildNativeClientOptions(props_);
-  InitLatencyBreakdown(props_);
   fail_fast_ = ParseBool(props_, "nofdb_full_fail_fast", true);
   native_rpc_wait_timeout_ms_ =
       ParseUint32(props_, "nofdb_full_native_rpc_wait_timeout_ms", 0);
@@ -170,10 +168,19 @@ FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
       props_, "nofdb_full_native_rpc_fail_endpoint_on_timeout", true);
   native_rpc_auto_reconnect_failed_endpoint_ = ParseBool(
       props_, "nofdb_full_native_rpc_auto_reconnect_failed_endpoint", true);
+  native_options_ = BuildNativeClientOptions(props_);
+  InitLatencyBreakdown(props_);
   InitEval11Monitor(props_);
   if (native_rpc_wait_timeout_ms_ == 0 && eval11_monitor_enabled_) {
     native_rpc_wait_timeout_ms_ = eval11_recovery_timeout_ms_ + 10000;
   }
+  Eval11RecordEvent(
+      "native_rpc_config",
+      "wait_timeout_ms=" + std::to_string(native_rpc_wait_timeout_ms_) +
+          " fail_endpoint_on_timeout=" +
+          std::to_string(native_rpc_fail_endpoint_on_timeout_ ? 1 : 0) +
+          " auto_reconnect_failed_endpoint=" +
+          std::to_string(native_rpc_auto_reconnect_failed_endpoint_ ? 1 : 0));
 }
 
 FullNoFDB::~FullNoFDB() { Close(); }
