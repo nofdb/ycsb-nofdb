@@ -972,8 +972,37 @@ int FullNoFDB::WaitNativeTicket(
       native_rpc_wait_timeout_ms_ == 0
           ? 0
           : static_cast<uint64_t>(native_rpc_wait_timeout_ms_) * 1000000ULL;
+  const size_t ticket_owner = ticket->owner_index();
   uint64_t spins = 0;
   while (!ticket->completed()) {
+    const uint64_t observed_generation =
+        endpoint_generation_.load(std::memory_order_acquire);
+    if (observed_generation != ctx->endpoint_generation) {
+      bool ticket_owner_replaced = false;
+      std::string replacement_endpoint;
+      {
+        std::lock_guard<std::mutex> lock(endpoint_mu_);
+        if (ticket_owner < endpoints_.size()) {
+          replacement_endpoint = endpoints_[ticket_owner].printable;
+          ticket_owner_replaced =
+              ticket_owner >= ctx->endpoint_strings.size() ||
+              ctx->endpoint_strings[ticket_owner] != replacement_endpoint;
+        }
+      }
+      if (ticket_owner_replaced) {
+        Eval11RecordEvent(
+            "native_ticket_endpoint_replaced",
+            "owner=" + std::to_string(ticket_owner) +
+                " endpoint=" + replacement_endpoint);
+        ctx->native_client->FailEndpoint(
+            ticket_owner, ROCKSDB_NAMESPACE::Status::IOError(
+                              "NoFDB native RPC endpoint replaced"));
+      }
+      RefreshThreadEndpointTable(ctx);
+      if (!ctx->connect_ok) {
+        return DB::kErrorConflict;
+      }
+    }
     ctx->native_client->Poll(0);
     ++spins;
     if ((spins & 0x3ffULL) == 0) {
