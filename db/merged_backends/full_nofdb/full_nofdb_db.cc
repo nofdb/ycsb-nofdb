@@ -41,6 +41,8 @@ struct FullNoFDBThreadContext {
 
 namespace {
 
+constexpr uint32_t kMaxEval11BackendEvents = 65536;
+
 thread_local std::unique_ptr<FullNoFDBThreadContext> g_thread_context;
 
 std::string TrimCopy(const std::string& input) {
@@ -164,6 +166,8 @@ FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
   fail_fast_ = ParseBool(props_, "nofdb_full_fail_fast", true);
   native_rpc_wait_timeout_ms_ =
       ParseUint32(props_, "nofdb_full_native_rpc_wait_timeout_ms", 0);
+  native_rpc_fail_endpoint_on_timeout_ = ParseBool(
+      props_, "nofdb_full_native_rpc_fail_endpoint_on_timeout", true);
   InitEval11Monitor(props_);
   if (native_rpc_wait_timeout_ms_ == 0 && eval11_monitor_enabled_) {
     native_rpc_wait_timeout_ms_ = eval11_recovery_timeout_ms_ + 10000;
@@ -531,6 +535,10 @@ void FullNoFDB::StopEval11Monitor() {
 void FullNoFDB::Eval11RecordEvent(const std::string& event,
                                   const std::string& detail) const {
   if (eval11_event_file_.empty()) {
+    return;
+  }
+  if (eval11_event_count_.fetch_add(1, std::memory_order_relaxed) >=
+      kMaxEval11BackendEvents) {
     return;
   }
   std::ofstream out(eval11_event_file_,
@@ -1017,9 +1025,14 @@ int FullNoFDB::WaitNativeTicket(
         const size_t owner = ticket->owner_index();
         Eval11RecordEvent("native_ticket_timeout",
                           "owner=" + std::to_string(owner));
-        ctx->native_client->FailEndpoint(
-            owner, ROCKSDB_NAMESPACE::Status::TimedOut(
-                       "NoFDB native RPC wait timed out"));
+        ROCKSDB_NAMESPACE::Status timeout_status =
+            ROCKSDB_NAMESPACE::Status::TimedOut(
+                "NoFDB native RPC wait timed out");
+        if (native_rpc_fail_endpoint_on_timeout_) {
+          ctx->native_client->FailEndpoint(owner, timeout_status);
+        } else {
+          ctx->native_client->CompleteTicketWithStatus(ticket, timeout_status);
+        }
       }
     }
     CpuRelax();
