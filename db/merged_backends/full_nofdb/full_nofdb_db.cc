@@ -168,6 +168,8 @@ FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
       ParseUint32(props_, "nofdb_full_native_rpc_wait_timeout_ms", 0);
   native_rpc_fail_endpoint_on_timeout_ = ParseBool(
       props_, "nofdb_full_native_rpc_fail_endpoint_on_timeout", true);
+  native_rpc_auto_reconnect_failed_endpoint_ = ParseBool(
+      props_, "nofdb_full_native_rpc_auto_reconnect_failed_endpoint", true);
   InitEval11Monitor(props_);
   if (native_rpc_wait_timeout_ms_ == 0 && eval11_monitor_enabled_) {
     native_rpc_wait_timeout_ms_ = eval11_recovery_timeout_ms_ + 10000;
@@ -311,6 +313,8 @@ FullNoFDB::BuildNativeClientOptions(
       ParseSizeT(props, "max_response_size", 64ULL * 1024ULL * 1024ULL);
   options.eval11_event_file =
       props.GetProperty("nofdb_full_eval11_event_file");
+  options.auto_reconnect_failed_endpoint =
+      native_rpc_auto_reconnect_failed_endpoint_;
 
   const bool require_rdma =
       transport_ == Transport::kNativeRdma ||
