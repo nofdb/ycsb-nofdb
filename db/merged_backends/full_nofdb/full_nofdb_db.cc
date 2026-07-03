@@ -36,6 +36,7 @@ struct FullNoFDBThreadContext {
   bool connect_ok = false;
   std::string connect_error;
   uint64_t endpoint_generation = 0;
+  std::vector<std::string> endpoint_strings;
 };
 
 namespace {
@@ -161,7 +162,12 @@ FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
   native_options_ = BuildNativeClientOptions(props_);
   InitLatencyBreakdown(props_);
   fail_fast_ = ParseBool(props_, "nofdb_full_fail_fast", true);
+  native_rpc_wait_timeout_ms_ =
+      ParseUint32(props_, "nofdb_full_native_rpc_wait_timeout_ms", 0);
   InitEval11Monitor(props_);
+  if (native_rpc_wait_timeout_ms_ == 0 && eval11_monitor_enabled_) {
+    native_rpc_wait_timeout_ms_ = eval11_recovery_timeout_ms_ + 10000;
+  }
 }
 
 FullNoFDB::~FullNoFDB() { Close(); }
@@ -332,14 +338,17 @@ void FullNoFDB::ConnectThreadContext(FullNoFDBThreadContext* ctx) const {
       ctx->legacy_tcp.reset(new NoFDBConnection(endpoint_strings_));
       ctx->endpoint_generation =
           endpoint_generation_.load(std::memory_order_acquire);
+      ctx->endpoint_strings = endpoint_strings_;
       ctx->connect_ok = true;
       return;
     }
 
     nofdb_rpc::NoFDBHighPerformanceClientOptions options_copy;
+    std::vector<std::string> endpoint_strings_copy;
     {
       std::lock_guard<std::mutex> lock(endpoint_mu_);
       options_copy = native_options_;
+      endpoint_strings_copy = endpoint_strings_;
     }
     ctx->native_client.reset(
         new nofdb_rpc::NoFDBHighPerformanceClient(options_copy));
@@ -352,6 +361,7 @@ void FullNoFDB::ConnectThreadContext(FullNoFDBThreadContext* ctx) const {
     }
     ctx->endpoint_generation =
         endpoint_generation_.load(std::memory_order_acquire);
+    ctx->endpoint_strings = std::move(endpoint_strings_copy);
     ctx->connect_ok = true;
   } catch (const std::exception& e) {
     ctx->connect_error = e.what();
@@ -376,6 +386,10 @@ void FullNoFDB::RefreshThreadEndpointTable(
     endpoints = endpoints_;
   }
   for (size_t i = 0; i < endpoints.size(); ++i) {
+    if (i < ctx->endpoint_strings.size() &&
+        ctx->endpoint_strings[i] == endpoints[i].printable) {
+      continue;
+    }
     nofdb_rpc::NoFDBHighPerformanceClientEndpoint endpoint;
     endpoint.host = endpoints[i].host;
     endpoint.port = endpoints[i].port;
@@ -386,6 +400,10 @@ void FullNoFDB::RefreshThreadEndpointTable(
       ctx->connect_error = status.ToString();
       return;
     }
+    if (ctx->endpoint_strings.size() < endpoints.size()) {
+      ctx->endpoint_strings.resize(endpoints.size());
+    }
+    ctx->endpoint_strings[i] = endpoints[i].printable;
   }
   ctx->endpoint_generation = generation;
 }
@@ -949,8 +967,30 @@ int FullNoFDB::WaitNativeTicket(
   if (ctx == nullptr || !ctx->native_client || ticket == nullptr) {
     return DB::kErrorConflict;
   }
+  const uint64_t wait_start_ns = NowNs();
+  const uint64_t timeout_ns =
+      native_rpc_wait_timeout_ms_ == 0
+          ? 0
+          : static_cast<uint64_t>(native_rpc_wait_timeout_ms_) * 1000000ULL;
+  uint64_t spins = 0;
   while (!ticket->completed()) {
     ctx->native_client->Poll(0);
+    ++spins;
+    if ((spins & 0x3ffULL) == 0) {
+      RefreshThreadEndpointTable(ctx);
+      if (!ctx->connect_ok) {
+        return DB::kErrorConflict;
+      }
+      if (timeout_ns != 0 && NowNs() - wait_start_ns >= timeout_ns &&
+          !ticket->completed()) {
+        const size_t owner = ticket->owner_index();
+        Eval11RecordEvent("native_ticket_timeout",
+                          "owner=" + std::to_string(owner));
+        ctx->native_client->FailEndpoint(
+            owner, ROCKSDB_NAMESPACE::Status::TimedOut(
+                       "NoFDB native RPC wait timed out"));
+      }
+    }
     CpuRelax();
   }
   const ROCKSDB_NAMESPACE::Status status = ticket->status();

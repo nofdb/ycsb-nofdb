@@ -149,11 +149,13 @@ size_t DelegateClient(ycsbc::DB *db, ycsbc::CoreWorkload *wl, const size_t num_o
   for (size_t i = 0; i < num_ops; ++i) {
     ycsbc::Operation op;
     timer.Reset();
+    bool ok = false;
     if (is_loading) {
-      oks += client.DoInsert(thread_id);
+      ok = client.DoInsert(thread_id);
     } else {
-      oks += client.DoTransaction(op, thread_id);
+      ok = client.DoTransaction(op, thread_id);
     }
+    oks += ok;
     double duration = timer.GetDurationUs();
     hist->Add(duration);
     if (hist_read && hist_write)
@@ -179,11 +181,11 @@ size_t DelegateClient(ycsbc::DB *db, ycsbc::CoreWorkload *wl, const size_t num_o
       }
     }
 #ifdef QPS_RECORD
-  if (qps_record)
+  if (qps_record && ok)
     qps_record->fetch_add(1, std::memory_order_relaxed);
 #endif 
     // 每 1M 打印一次（每个 client 线程）
-    if (oks % 1000000 == 0)
+    if (oks != 0 && oks % 1000000 == 0)
       std::cout << "oks: " << oks << std::endl;
   }
   // db->Close();
@@ -202,7 +204,8 @@ size_t DelegateClientForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
   while (std::chrono::steady_clock::now() < deadline) {
     ycsbc::Operation op;
     timer.Reset();
-    oks += client.DoTransaction(op, thread_id);
+    const bool ok = client.DoTransaction(op, thread_id);
+    oks += ok;
     double duration = timer.GetDurationUs();
     hist->Add(duration);
     if (hist_read && hist_write)
@@ -228,10 +231,10 @@ size_t DelegateClientForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
       }
     }
 #ifdef QPS_RECORD
-    if (qps_record)
+    if (qps_record && ok)
       qps_record->fetch_add(1, std::memory_order_relaxed);
 #endif
-    if (oks % 1000000 == 0)
+    if (oks != 0 && oks % 1000000 == 0)
       std::cout << "oks: " << oks << std::endl;
   }
   return oks;
@@ -247,14 +250,15 @@ size_t DelegateLoadForDuration(ycsbc::DB *db, ycsbc::CoreWorkload *wl,
   utils::Timer timer;
   while (std::chrono::steady_clock::now() < deadline) {
     timer.Reset();
-    oks += client.DoInsert(thread_id);
+    const bool ok = client.DoInsert(thread_id);
+    oks += ok;
     double duration = timer.GetDurationUs();
     hist->Add(duration);
 #ifdef QPS_RECORD
-    if (qps_record)
+    if (qps_record && ok)
       qps_record->fetch_add(1, std::memory_order_relaxed);
 #endif
-    if (oks % 1000000 == 0)
+    if (oks != 0 && oks % 1000000 == 0)
       std::cout << "oks: " << oks << std::endl;
   }
   return oks;

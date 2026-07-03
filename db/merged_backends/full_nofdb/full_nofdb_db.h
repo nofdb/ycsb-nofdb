@@ -124,6 +124,7 @@ class FullNoFDB : public DB {
   nofdb_rpc::NoFDBHighPerformanceClientOptions native_options_;
   mutable std::mutex endpoint_mu_;
   std::atomic<uint64_t> endpoint_generation_{0};
+  uint32_t native_rpc_wait_timeout_ms_ = 0;
   bool eval11_monitor_enabled_ = false;
   std::vector<std::string> eval11_control_addrs_;
   uint32_t eval11_heartbeat_period_ms_ = 50;
