@@ -436,13 +436,16 @@ void FullNoFDB::InitEval11Monitor(const utils::Properties& props) {
       ParseUint32(props, "nofdb_full_eval11_heartbeat_period_ms", 50);
   eval11_heartbeat_timeout_ms_ =
       ParseUint32(props, "nofdb_full_eval11_heartbeat_timeout_ms", 50);
+  eval11_recovery_timeout_ms_ =
+      ParseUint32(props, "nofdb_full_eval11_recovery_timeout_ms", 60000);
   eval11_failure_threshold_ =
       ParseUint32(props, "nofdb_full_eval11_failure_threshold", 2);
   if (eval11_heartbeat_period_ms_ == 0 ||
       eval11_heartbeat_timeout_ms_ == 0 ||
+      eval11_recovery_timeout_ms_ == 0 ||
       eval11_failure_threshold_ == 0) {
     throw std::invalid_argument(
-        "Eval11 monitor heartbeat period, timeout and threshold must be > 0");
+        "Eval11 monitor heartbeat/recovery timeouts and threshold must be > 0");
   }
   eval11_recovery_node_index_ =
       ParseInt(props, "nofdb_full_eval11_recovery_node_index", -1);
@@ -570,7 +573,7 @@ bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
   brpc::ChannelOptions options;
   options.protocol = "baidu_std";
   options.connection_type = "single";
-  options.timeout_ms = 10000;
+  options.timeout_ms = static_cast<int>(eval11_recovery_timeout_ms_);
   options.max_retry = 0;
   if (channel.Init(eval11_control_addrs_[recovery_node].c_str(), "", &options) !=
       0) {

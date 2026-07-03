@@ -128,6 +128,7 @@ class FullNoFDB : public DB {
   std::vector<std::string> eval11_control_addrs_;
   uint32_t eval11_heartbeat_period_ms_ = 50;
   uint32_t eval11_heartbeat_timeout_ms_ = 50;
+  uint32_t eval11_recovery_timeout_ms_ = 60000;
   uint32_t eval11_failure_threshold_ = 2;
   int eval11_recovery_node_index_ = -1;
   uint32_t eval11_owner_thread_num_ = 1;
