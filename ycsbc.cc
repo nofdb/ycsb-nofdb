@@ -34,6 +34,7 @@ using namespace std;
 static std::string g_export_file;
 static std::string g_histogram_export_file;
 static std::string g_handler_latency_export_file;
+static std::string g_qps_output_file;
 
 void UsageMessage(const char *command);
 bool StrStartWith(const char *str, const char *pre);
@@ -115,10 +116,12 @@ void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_record
   std::ios::openmode open_mode = is_loading ? std::ios::out : (std::ios::out | std::ios::app);
   std::string title = is_loading ? "Load Stage QPS: " : "Transaction Stage QPS: ";
 
-  std::ofstream qps_fout("qps_output.log", open_mode);
+  const std::string qps_path =
+      g_qps_output_file.empty() ? "qps_output.log" : g_qps_output_file;
+  std::ofstream qps_fout(qps_path, open_mode);
   if (!qps_fout)
   {
-    std::cerr << "Cannot open qps_output.log" << std::endl;
+    std::cerr << "Cannot open QPS output file: " << qps_path << std::endl;
     exit(EXIT_FAILURE);
   }
   qps_fout << title << std::endl;
@@ -872,6 +875,18 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         g_handler_latency_export_file = argv[argindex];
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-qps_output_file") == 0 ||
+             strcmp(argv[argindex], "-qps_output") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        g_qps_output_file = argv[argindex];
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-phase_pause_seconds") == 0)
     {
         argindex++;
@@ -1047,6 +1062,7 @@ void UsageMessage(const char *command) {
   cout << "  -exportfile: the \'Load\' and \'Run\' Stage's statistics output file" << endl;
   cout << "  -histogram_export_file: machine-readable latency histogram CSV output file" << endl;
   cout << "  -handler_latency_export_file: per-handler read latency TSV output file" << endl;
+  cout << "  -qps_output_file: per-second QPS output file when QPS_RECORD is enabled" << endl;
   cout << "  -eval09_trace_enabled: true or false; enable sampled KV/storage split trace" << endl;
   cout << "  -eval09_trace_samples_output: sampled request trace TSV output file" << endl;
   cout << "  -eval09_trace_summary_output: sampled trace summary TSV output file" << endl;

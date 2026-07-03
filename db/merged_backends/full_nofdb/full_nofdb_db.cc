@@ -2,6 +2,9 @@
 
 #include "db/merged_backends/full_nofdb/full_nofdb_db.h"
 
+#include <brpc/channel.h>
+#include <brpc/controller.h>
+
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -12,6 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -31,6 +35,7 @@ struct FullNoFDBThreadContext {
   std::unique_ptr<nofdb_rpc::NoFDBHighPerformanceClient> native_client;
   bool connect_ok = false;
   std::string connect_error;
+  uint64_t endpoint_generation = 0;
 };
 
 namespace {
@@ -112,6 +117,24 @@ int ParseInt(const utils::Properties& props, const std::string& key,
   return std::stoi(raw);
 }
 
+std::string PropertyOrAlias(const utils::Properties& props,
+                            const std::string& key,
+                            const std::string& alias = std::string()) {
+  std::string value = props.GetProperty(key);
+  if (value.empty() && !alias.empty()) {
+    value = props.GetProperty(alias);
+  }
+  return value;
+}
+
+std::string HostFromEndpoint(const std::string& endpoint) {
+  const size_t colon = endpoint.rfind(':');
+  if (colon == std::string::npos) {
+    return endpoint;
+  }
+  return endpoint.substr(0, colon);
+}
+
 void CpuRelax() {
 #if defined(__x86_64__) || defined(__i386__)
   _mm_pause();
@@ -138,6 +161,7 @@ FullNoFDB::FullNoFDB(const utils::Properties& props) : props_(props) {
   native_options_ = BuildNativeClientOptions(props_);
   InitLatencyBreakdown(props_);
   fail_fast_ = ParseBool(props_, "nofdb_full_fail_fast", true);
+  InitEval11Monitor(props_);
 }
 
 FullNoFDB::~FullNoFDB() { Close(); }
@@ -306,12 +330,19 @@ void FullNoFDB::ConnectThreadContext(FullNoFDBThreadContext* ctx) const {
   try {
     if (transport_ == Transport::kTcpBaiduStdLegacy) {
       ctx->legacy_tcp.reset(new NoFDBConnection(endpoint_strings_));
+      ctx->endpoint_generation =
+          endpoint_generation_.load(std::memory_order_acquire);
       ctx->connect_ok = true;
       return;
     }
 
+    nofdb_rpc::NoFDBHighPerformanceClientOptions options_copy;
+    {
+      std::lock_guard<std::mutex> lock(endpoint_mu_);
+      options_copy = native_options_;
+    }
     ctx->native_client.reset(
-        new nofdb_rpc::NoFDBHighPerformanceClient(native_options_));
+        new nofdb_rpc::NoFDBHighPerformanceClient(options_copy));
     const ROCKSDB_NAMESPACE::Status status = ctx->native_client->Connect();
     if (!status.ok()) {
       ctx->connect_error = status.ToString();
@@ -319,11 +350,44 @@ void FullNoFDB::ConnectThreadContext(FullNoFDBThreadContext* ctx) const {
       ctx->connect_ok = false;
       return;
     }
+    ctx->endpoint_generation =
+        endpoint_generation_.load(std::memory_order_acquire);
     ctx->connect_ok = true;
   } catch (const std::exception& e) {
     ctx->connect_error = e.what();
     ctx->connect_ok = false;
   }
+}
+
+void FullNoFDB::RefreshThreadEndpointTable(
+    FullNoFDBThreadContext* ctx) const {
+  if (ctx == nullptr || !ctx->native_client ||
+      transport_ == Transport::kTcpBaiduStdLegacy) {
+    return;
+  }
+  const uint64_t generation =
+      endpoint_generation_.load(std::memory_order_acquire);
+  if (ctx->endpoint_generation == generation) {
+    return;
+  }
+  std::vector<ParsedEndpoint> endpoints;
+  {
+    std::lock_guard<std::mutex> lock(endpoint_mu_);
+    endpoints = endpoints_;
+  }
+  for (size_t i = 0; i < endpoints.size(); ++i) {
+    nofdb_rpc::NoFDBHighPerformanceClientEndpoint endpoint;
+    endpoint.host = endpoints[i].host;
+    endpoint.port = endpoints[i].port;
+    const ROCKSDB_NAMESPACE::Status status =
+        ctx->native_client->ReplaceEndpoint(i, endpoint);
+    if (!status.ok()) {
+      ctx->connect_ok = false;
+      ctx->connect_error = status.ToString();
+      return;
+    }
+  }
+  ctx->endpoint_generation = generation;
 }
 
 FullNoFDBThreadContext* FullNoFDB::GetThreadContext() {
@@ -345,8 +409,299 @@ void FullNoFDB::ResetThreadContext() {
 }
 
 void FullNoFDB::Close() {
+  StopEval11Monitor();
   ResetThreadContext();
   WriteLatencyBreakdownFile();
+}
+
+void FullNoFDB::InitEval11Monitor(const utils::Properties& props) {
+  eval11_monitor_enabled_ =
+      ParseBool(props, "nofdb_full_eval11_monitor_enabled", false);
+  if (!eval11_monitor_enabled_) {
+    return;
+  }
+  if (transport_ == Transport::kTcpBaiduStdLegacy) {
+    throw std::invalid_argument(
+        "Eval11 full NoFDB monitor requires native TCP/RDMA transport");
+  }
+
+  eval11_control_addrs_ =
+      SplitList(props.GetProperty("nofdb_full_eval11_control_addrs"));
+  if (eval11_control_addrs_.empty()) {
+    throw std::invalid_argument(
+        "nofdb_full_eval11_monitor_enabled requires "
+        "nofdb_full_eval11_control_addrs");
+  }
+  eval11_heartbeat_period_ms_ =
+      ParseUint32(props, "nofdb_full_eval11_heartbeat_period_ms", 50);
+  eval11_heartbeat_timeout_ms_ =
+      ParseUint32(props, "nofdb_full_eval11_heartbeat_timeout_ms", 50);
+  eval11_failure_threshold_ =
+      ParseUint32(props, "nofdb_full_eval11_failure_threshold", 2);
+  if (eval11_heartbeat_period_ms_ == 0 ||
+      eval11_heartbeat_timeout_ms_ == 0 ||
+      eval11_failure_threshold_ == 0) {
+    throw std::invalid_argument(
+        "Eval11 monitor heartbeat period, timeout and threshold must be > 0");
+  }
+  eval11_recovery_node_index_ =
+      ParseInt(props, "nofdb_full_eval11_recovery_node_index", -1);
+  if (eval11_recovery_node_index_ >= 0 &&
+      static_cast<size_t>(eval11_recovery_node_index_) >=
+          eval11_control_addrs_.size()) {
+    throw std::invalid_argument(
+        "nofdb_full_eval11_recovery_node_index is out of range");
+  }
+  eval11_owner_thread_num_ =
+      ParseUint32(props, "nofdb_full_eval11_owner_thread_num", 1);
+  if (eval11_owner_thread_num_ == 0) {
+    throw std::invalid_argument(
+        "nofdb_full_eval11_owner_thread_num must be > 0");
+  }
+
+  eval11_replacement_ports_ =
+      props.GetProperty("nofdb_full_eval11_replacement_ports");
+  eval11_replacement_core_ids_ =
+      props.GetProperty("nofdb_full_eval11_replacement_core_ids");
+  eval11_replacement_db_path_ =
+      props.GetProperty("nofdb_full_eval11_replacement_db_path");
+  eval11_replacement_node_ip_ =
+      props.GetProperty("nofdb_full_eval11_replacement_node_ip");
+  eval11_nof_server_addrs_ =
+      props.GetProperty("nofdb_full_eval11_nof_server_addrs");
+  eval11_owner_data_transport_ =
+      PropertyOrAlias(props, "nofdb_full_eval11_owner_data_transport",
+                      "nofdb_full_owner_data_transport");
+  eval11_replication_mode_ =
+      PropertyOrAlias(props, "nofdb_full_eval11_replication_mode",
+                      "nofdb_full_replication_mode");
+  eval11_storage_replica_mode_ =
+      PropertyOrAlias(props, "nofdb_full_eval11_storage_replica_mode",
+                      "nofdb_full_storage_replica_mode");
+  eval11_event_file_ =
+      props.GetProperty("nofdb_full_eval11_event_file");
+
+  if (eval11_replacement_ports_.empty() ||
+      eval11_replacement_core_ids_.empty() ||
+      eval11_replacement_db_path_.empty()) {
+    throw std::invalid_argument(
+        "Eval11 monitor requires replacement ports, core ids and db path");
+  }
+
+  eval11_monitor_stop_.store(false, std::memory_order_release);
+  Eval11RecordEvent("monitor_start",
+                    "control_addrs=" +
+                        props.GetProperty("nofdb_full_eval11_control_addrs"));
+  eval11_monitor_thread_ = std::thread(&FullNoFDB::Eval11MonitorLoop, this);
+}
+
+void FullNoFDB::StopEval11Monitor() {
+  if (!eval11_monitor_enabled_) {
+    return;
+  }
+  eval11_monitor_stop_.store(true, std::memory_order_release);
+  if (eval11_monitor_thread_.joinable()) {
+    eval11_monitor_thread_.join();
+  }
+}
+
+void FullNoFDB::Eval11RecordEvent(const std::string& event,
+                                  const std::string& detail) const {
+  if (eval11_event_file_.empty()) {
+    return;
+  }
+  std::ofstream out(eval11_event_file_,
+                    std::ios::out | std::ios::app);
+  if (!out.is_open()) {
+    return;
+  }
+  out << NowNs() << '\t' << event << '\t' << detail << '\n';
+}
+
+bool FullNoFDB::Eval11CheckNode(size_t node) {
+  if (node >= eval11_control_addrs_.size()) {
+    return false;
+  }
+
+  brpc::Channel channel;
+  brpc::ChannelOptions options;
+  options.protocol = "baidu_std";
+  options.connection_type = "single";
+  options.timeout_ms = static_cast<int>(eval11_heartbeat_timeout_ms_);
+  options.max_retry = 0;
+  if (channel.Init(eval11_control_addrs_[node].c_str(), "", &options) != 0) {
+    return false;
+  }
+
+  nofdb::DBMaintainService_Stub stub(&channel);
+  nofdb::DBMaintainRequest request;
+  nofdb::DBMaintainReply reply;
+  brpc::Controller cntl;
+  request.set_type(nofdb::CHECK);
+  stub.SendMaintainMsg(&cntl, &request, &reply, nullptr);
+  return !cntl.Failed() && reply.ok();
+}
+
+bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
+  if (failed_node >= eval11_control_addrs_.size()) {
+    return false;
+  }
+
+  size_t recovery_node = eval11_control_addrs_.size();
+  if (eval11_recovery_node_index_ >= 0) {
+    recovery_node = static_cast<size_t>(eval11_recovery_node_index_);
+  } else {
+    for (size_t i = 0; i < eval11_control_addrs_.size(); ++i) {
+      if (i != failed_node) {
+        recovery_node = i;
+        break;
+      }
+    }
+  }
+  if (recovery_node >= eval11_control_addrs_.size() ||
+      recovery_node == failed_node) {
+    Eval11RecordEvent("recover_failed",
+                      "failed_node=" + std::to_string(failed_node) +
+                          " reason=no_recovery_node");
+    return false;
+  }
+
+  brpc::Channel channel;
+  brpc::ChannelOptions options;
+  options.protocol = "baidu_std";
+  options.connection_type = "single";
+  options.timeout_ms = 10000;
+  options.max_retry = 0;
+  if (channel.Init(eval11_control_addrs_[recovery_node].c_str(), "", &options) !=
+      0) {
+    Eval11RecordEvent("recover_failed",
+                      "failed_node=" + std::to_string(failed_node) +
+                          " recovery_node=" +
+                          std::to_string(recovery_node) +
+                          " reason=channel_init");
+    return false;
+  }
+
+  nofdb::DBFullOwnerRecoveryCommand command;
+  command.set_failed_node_id(static_cast<uint32_t>(failed_node));
+  command.set_failed_global_owner_base(
+      static_cast<uint32_t>(failed_node) * eval11_owner_thread_num_);
+  command.set_failed_global_owner_count(
+      static_cast<uint32_t>(eval11_control_addrs_.size()) *
+      eval11_owner_thread_num_);
+  command.set_owner_thread_num(eval11_owner_thread_num_);
+  if (!eval11_replacement_node_ip_.empty()) {
+    command.set_replacement_node_ip(eval11_replacement_node_ip_);
+  } else {
+    command.set_replacement_node_ip(HostFromEndpoint(
+        eval11_control_addrs_[recovery_node]));
+  }
+  command.set_replacement_ports(eval11_replacement_ports_);
+  command.set_replacement_core_ids(eval11_replacement_core_ids_);
+  command.set_db_path(eval11_replacement_db_path_);
+  if (!eval11_nof_server_addrs_.empty()) {
+    command.set_nof_server_addrs(eval11_nof_server_addrs_);
+  }
+  if (!eval11_owner_data_transport_.empty()) {
+    command.set_owner_data_transport(eval11_owner_data_transport_);
+  }
+  if (!eval11_replication_mode_.empty()) {
+    command.set_replication_mode(eval11_replication_mode_);
+  }
+  if (!eval11_storage_replica_mode_.empty()) {
+    command.set_storage_replica_mode(eval11_storage_replica_mode_);
+  }
+
+  nofdb::DBMaintainRequest request;
+  nofdb::DBMaintainReply reply;
+  std::string payload;
+  command.SerializeToString(&payload);
+  request.set_type(nofdb::RECOVER_FULL_OWNER);
+  request.set_data(payload);
+
+  brpc::Controller cntl;
+  nofdb::DBMaintainService_Stub stub(&channel);
+  Eval11RecordEvent("recover_request",
+                    "failed_node=" + std::to_string(failed_node) +
+                        " recovery_node=" + std::to_string(recovery_node));
+  stub.SendMaintainMsg(&cntl, &request, &reply, nullptr);
+  if (cntl.Failed() || !reply.ok()) {
+    Eval11RecordEvent("recover_failed",
+                      "failed_node=" + std::to_string(failed_node) +
+                          " recovery_node=" +
+                          std::to_string(recovery_node) +
+                          " reason=" +
+                          (cntl.Failed() ? cntl.ErrorText()
+                                         : "recovery_reply_not_ok"));
+    return false;
+  }
+
+  nofdb::DBFullOwnerRecoveryReply recovery_reply;
+  if (!recovery_reply.ParseFromString(reply.data()) || !recovery_reply.ok()) {
+    Eval11RecordEvent("recover_failed",
+                      "failed_node=" + std::to_string(failed_node) +
+                          " recovery_node=" +
+                          std::to_string(recovery_node) +
+                          " reason=" +
+                          (recovery_reply.status().empty()
+                               ? "invalid_recovery_payload"
+                               : recovery_reply.status()));
+    return false;
+  }
+
+  for (int i = 0; i < recovery_reply.endpoints_size(); ++i) {
+    const nofdb::DBFullOwnerEndpoint& endpoint =
+        recovery_reply.endpoints(i);
+    const std::string update =
+        "REPLACE_ENDPOINT " + std::to_string(endpoint.route_owner_id()) + " " +
+        endpoint.host() + ":" + std::to_string(endpoint.port());
+    if (ReplaceEndpointFromCommand(update) != DB::kOK) {
+      Eval11RecordEvent("client_update_failed", update);
+      return false;
+    }
+    Eval11RecordEvent("client_endpoint_replaced", update);
+  }
+
+  Eval11RecordEvent("recover_done",
+                    "failed_node=" + std::to_string(failed_node) +
+                        " recovery_node=" + std::to_string(recovery_node) +
+                        " endpoints=" +
+                        std::to_string(recovery_reply.endpoints_size()) +
+                        " ready_time_ns=" +
+                        std::to_string(recovery_reply.ready_time_ns()));
+  return true;
+}
+
+void FullNoFDB::Eval11MonitorLoop() {
+  std::vector<uint32_t> failure_counts(eval11_control_addrs_.size(), 0);
+  std::vector<bool> recovered(eval11_control_addrs_.size(), false);
+  while (!eval11_monitor_stop_.load(std::memory_order_acquire)) {
+    for (size_t node = 0; node < eval11_control_addrs_.size(); ++node) {
+      if (recovered[node]) {
+        continue;
+      }
+      if (Eval11CheckNode(node)) {
+        failure_counts[node] = 0;
+        continue;
+      }
+      ++failure_counts[node];
+      Eval11RecordEvent("heartbeat_failed",
+                        "node=" + std::to_string(node) +
+                            " count=" +
+                            std::to_string(failure_counts[node]));
+      if (failure_counts[node] >= eval11_failure_threshold_) {
+        const bool ok = Eval11RecoverNode(node);
+        recovered[node] = ok;
+        if (ok) {
+          return;
+        }
+        failure_counts[node] = 0;
+      }
+    }
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(eval11_heartbeat_period_ms_));
+  }
+  Eval11RecordEvent("monitor_stop", "requested=true");
 }
 
 void FullNoFDB::InitLatencyBreakdown(const utils::Properties& props) {
@@ -627,6 +982,10 @@ int FullNoFDB::NativePut(FullNoFDBThreadContext* ctx, const std::string& key,
   if (ctx == nullptr || !ctx->native_client) {
     return DB::kErrorConflict;
   }
+  RefreshThreadEndpointTable(ctx);
+  if (!ctx->connect_ok) {
+    return DB::kErrorConflict;
+  }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
   if (timing != nullptr && timing->client_send_ns == 0) {
     timing->client_send_ns = NowNs();
@@ -651,6 +1010,10 @@ int FullNoFDB::NativeGet(FullNoFDBThreadContext* ctx, const std::string& key,
                          std::string* value, uint64_t trace_id,
                          NoFDBRpcTiming* timing) {
   if (ctx == nullptr || !ctx->native_client) {
+    return DB::kErrorConflict;
+  }
+  RefreshThreadEndpointTable(ctx);
+  if (!ctx->connect_ok) {
     return DB::kErrorConflict;
   }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
@@ -686,6 +1049,10 @@ int FullNoFDB::NativeDelete(FullNoFDBThreadContext* ctx,
                             const std::string& key, uint64_t trace_id,
                             NoFDBRpcTiming* timing) {
   if (ctx == nullptr || !ctx->native_client) {
+    return DB::kErrorConflict;
+  }
+  RefreshThreadEndpointTable(ctx);
+  if (!ctx->connect_ok) {
     return DB::kErrorConflict;
   }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;
@@ -802,7 +1169,72 @@ int FullNoFDB::Delete(const std::string& table, const std::string& key) {
   return HandleStatus("delete", code);
 }
 
+int FullNoFDB::ReplaceEndpointFromCommand(const std::string& command) {
+  if (transport_ == Transport::kTcpBaiduStdLegacy) {
+    return DB::kErrorConflict;
+  }
+  std::stringstream ss(command);
+  std::string op;
+  ss >> op;
+  if (op != "REPLACE_ENDPOINT") {
+    return DB::kErrorConflict;
+  }
+
+  std::string owner_token;
+  std::string endpoint_token;
+  ss >> owner_token >> endpoint_token;
+  if (owner_token.empty()) {
+    return DB::kErrorConflict;
+  }
+  if (owner_token.rfind("owner=", 0) == 0) {
+    owner_token = owner_token.substr(6);
+  }
+  if (endpoint_token.rfind("endpoint=", 0) == 0) {
+    endpoint_token = endpoint_token.substr(9);
+  }
+  if (endpoint_token.empty()) {
+    return DB::kErrorConflict;
+  }
+
+  size_t owner = 0;
+  try {
+    owner = static_cast<size_t>(std::stoull(owner_token));
+  } catch (const std::exception&) {
+    return DB::kErrorConflict;
+  }
+  const size_t colon = endpoint_token.rfind(':');
+  if (colon == std::string::npos || colon == 0 ||
+      colon + 1 >= endpoint_token.size()) {
+    return DB::kErrorConflict;
+  }
+  ParsedEndpoint endpoint;
+  endpoint.host = endpoint_token.substr(0, colon);
+  try {
+    endpoint.port =
+        ParseUint16(endpoint_token.substr(colon + 1), "replacement owner port");
+  } catch (const std::exception&) {
+    return DB::kErrorConflict;
+  }
+  endpoint.printable = endpoint.host + ":" + std::to_string(endpoint.port);
+
+  {
+    std::lock_guard<std::mutex> lock(endpoint_mu_);
+    if (owner >= endpoints_.size() || owner >= native_options_.owners.size()) {
+      return DB::kErrorConflict;
+    }
+    endpoints_[owner] = endpoint;
+    endpoint_strings_[owner] = endpoint.printable;
+    native_options_.owners[owner].host = endpoint.host;
+    native_options_.owners[owner].port = endpoint.port;
+    endpoint_generation_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return DB::kOK;
+}
+
 int FullNoFDB::Special(const std::string& command) {
+  if (command.rfind("REPLACE_ENDPOINT", 0) == 0) {
+    return ReplaceEndpointFromCommand(command);
+  }
   if (command == "PAUSE") {
     const std::string stats_file =
         props_.GetProperty("nofdb_full_read_cache_stats_file");
@@ -868,6 +1300,10 @@ int FullNoFDB::NativeControlToEndpoint(FullNoFDBThreadContext* ctx,
   }
   ConnectThreadContext(ctx);
   if (!ctx->connect_ok || ctx->native_client == nullptr) {
+    return DB::kErrorConflict;
+  }
+  RefreshThreadEndpointTable(ctx);
+  if (!ctx->connect_ok) {
     return DB::kErrorConflict;
   }
   nofdb_rpc::NoFDBHighPerformanceClientTicket* ticket = nullptr;

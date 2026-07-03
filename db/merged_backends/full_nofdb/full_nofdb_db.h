@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/db.h"
@@ -63,6 +64,15 @@ class FullNoFDB : public DB {
   FullNoFDBThreadContext* GetThreadContext();
   void ResetThreadContext();
   void ConnectThreadContext(FullNoFDBThreadContext* ctx) const;
+  void RefreshThreadEndpointTable(FullNoFDBThreadContext* ctx) const;
+  int ReplaceEndpointFromCommand(const std::string& command);
+  void InitEval11Monitor(const utils::Properties& props);
+  void StopEval11Monitor();
+  void Eval11MonitorLoop();
+  bool Eval11CheckNode(size_t node);
+  bool Eval11RecoverNode(size_t failed_node);
+  void Eval11RecordEvent(const std::string& event,
+                         const std::string& detail) const;
 
   int LegacyTcpPut(FullNoFDBThreadContext* ctx, const std::string& key,
                    const std::string& value, uint64_t trace_id,
@@ -112,6 +122,26 @@ class FullNoFDB : public DB {
   std::vector<std::string> endpoint_strings_;
 
   nofdb_rpc::NoFDBHighPerformanceClientOptions native_options_;
+  mutable std::mutex endpoint_mu_;
+  std::atomic<uint64_t> endpoint_generation_{0};
+  bool eval11_monitor_enabled_ = false;
+  std::vector<std::string> eval11_control_addrs_;
+  uint32_t eval11_heartbeat_period_ms_ = 50;
+  uint32_t eval11_heartbeat_timeout_ms_ = 50;
+  uint32_t eval11_failure_threshold_ = 2;
+  int eval11_recovery_node_index_ = -1;
+  uint32_t eval11_owner_thread_num_ = 1;
+  std::string eval11_replacement_ports_;
+  std::string eval11_replacement_core_ids_;
+  std::string eval11_replacement_db_path_;
+  std::string eval11_replacement_node_ip_;
+  std::string eval11_nof_server_addrs_;
+  std::string eval11_owner_data_transport_;
+  std::string eval11_replication_mode_;
+  std::string eval11_storage_replica_mode_;
+  std::string eval11_event_file_;
+  std::thread eval11_monitor_thread_;
+  std::atomic<bool> eval11_monitor_stop_{false};
 
   bool latency_breakdown_enabled_ = false;
   bool fail_fast_ = true;
