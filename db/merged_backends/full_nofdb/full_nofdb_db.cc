@@ -305,6 +305,8 @@ FullNoFDB::BuildNativeClientOptions(
   }
   options.max_response_size =
       ParseSizeT(props, "max_response_size", 64ULL * 1024ULL * 1024ULL);
+  options.eval11_event_file =
+      props.GetProperty("nofdb_full_eval11_event_file");
 
   const bool require_rdma =
       transport_ == Transport::kNativeRdma ||
