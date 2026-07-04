@@ -402,6 +402,7 @@ void FullNoFDB::RefreshThreadEndpointTable(
     std::lock_guard<std::mutex> lock(endpoint_mu_);
     endpoints = endpoints_;
   }
+  bool any_replaced = false;
   for (size_t i = 0; i < endpoints.size(); ++i) {
     if (i < ctx->endpoint_strings.size() &&
         ctx->endpoint_strings[i] == endpoints[i].printable) {
@@ -421,8 +422,13 @@ void FullNoFDB::RefreshThreadEndpointTable(
       ctx->endpoint_strings.resize(endpoints.size());
     }
     ctx->endpoint_strings[i] = endpoints[i].printable;
+    any_replaced = true;
   }
   ctx->endpoint_generation = generation;
+  if (any_replaced && eval11_monitor_enabled_) {
+    Eval11RecordEvent("thread_endpoint_refreshed",
+                      "generation=" + std::to_string(generation));
+  }
 }
 
 FullNoFDBThreadContext* FullNoFDB::GetThreadContext() {
@@ -475,6 +481,8 @@ void FullNoFDB::InitEval11Monitor(const utils::Properties& props) {
       ParseUint32(props, "nofdb_full_eval11_recovery_timeout_ms", 60000);
   eval11_failure_threshold_ =
       ParseUint32(props, "nofdb_full_eval11_failure_threshold", 2);
+  eval11_fault_node_index_ =
+      ParseUint32(props, "nofdb_full_eval11_fault_node_index", 0);
   if (eval11_heartbeat_period_ms_ == 0 ||
       eval11_heartbeat_timeout_ms_ == 0 ||
       eval11_recovery_timeout_ms_ == 0 ||
@@ -587,11 +595,12 @@ bool FullNoFDB::Eval11CheckNode(size_t node) {
   return !cntl.Failed() && reply.ok();
 }
 
-bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
-  if (failed_node >= eval11_control_addrs_.size()) {
+bool FullNoFDB::Eval11ResolveRecoveryNode(size_t failed_node,
+                                          size_t* recovery_node_out) const {
+  if (recovery_node_out == nullptr ||
+      failed_node >= eval11_control_addrs_.size()) {
     return false;
   }
-
   size_t recovery_node = eval11_control_addrs_.size();
   if (eval11_recovery_node_index_ >= 0) {
     recovery_node = static_cast<size_t>(eval11_recovery_node_index_);
@@ -605,7 +614,67 @@ bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
   }
   if (recovery_node >= eval11_control_addrs_.size() ||
       recovery_node == failed_node) {
-    Eval11RecordEvent("recover_failed",
+    return false;
+  }
+  *recovery_node_out = recovery_node;
+  return true;
+}
+
+bool FullNoFDB::Eval11BuildRecoveryCommand(
+    size_t failed_node, size_t recovery_node,
+    nofdb::DBFullOwnerRecoveryCommand* command) const {
+  if (command == nullptr || failed_node >= eval11_control_addrs_.size() ||
+      recovery_node >= eval11_control_addrs_.size()) {
+    return false;
+  }
+  command->Clear();
+  command->set_failed_node_id(static_cast<uint32_t>(failed_node));
+  command->set_failed_global_owner_base(
+      static_cast<uint32_t>(failed_node) * eval11_owner_thread_num_);
+  command->set_failed_global_owner_count(
+      static_cast<uint32_t>(eval11_control_addrs_.size()) *
+      eval11_owner_thread_num_);
+  command->set_owner_thread_num(eval11_owner_thread_num_);
+  if (!eval11_replacement_node_ip_.empty()) {
+    command->set_replacement_node_ip(eval11_replacement_node_ip_);
+  } else {
+    command->set_replacement_node_ip(
+        HostFromEndpoint(eval11_control_addrs_[recovery_node]));
+  }
+  command->set_replacement_ports(eval11_replacement_ports_);
+  command->set_replacement_core_ids(eval11_replacement_core_ids_);
+  command->set_replacement_background_core_ids(
+      eval11_replacement_background_core_ids_);
+  command->set_db_path(eval11_replacement_db_path_);
+  if (!eval11_nof_server_addrs_.empty()) {
+    command->set_nof_server_addrs(eval11_nof_server_addrs_);
+  }
+  if (!eval11_owner_data_transport_.empty()) {
+    command->set_owner_data_transport(eval11_owner_data_transport_);
+  }
+  if (!eval11_replication_mode_.empty()) {
+    command->set_replication_mode(eval11_replication_mode_);
+  }
+  if (!eval11_storage_replica_mode_.empty()) {
+    command->set_storage_replica_mode(eval11_storage_replica_mode_);
+  }
+  return true;
+}
+
+bool FullNoFDB::Eval11SendRecoveryCommand(
+    size_t failed_node, size_t recovery_node, int maintain_op_type,
+    const std::string& request_event, const std::string& failed_event,
+    nofdb::DBFullOwnerRecoveryReply* recovery_reply) {
+  if (recovery_reply == nullptr) {
+    return false;
+  }
+  recovery_reply->Clear();
+  if (failed_node >= eval11_control_addrs_.size()) {
+    return false;
+  }
+  if (recovery_node >= eval11_control_addrs_.size() ||
+      recovery_node == failed_node) {
+    Eval11RecordEvent(failed_event,
                       "failed_node=" + std::to_string(failed_node) +
                           " reason=no_recovery_node");
     return false;
@@ -619,7 +688,7 @@ bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
   options.max_retry = 0;
   if (channel.Init(eval11_control_addrs_[recovery_node].c_str(), "", &options) !=
       0) {
-    Eval11RecordEvent("recover_failed",
+    Eval11RecordEvent(failed_event,
                       "failed_node=" + std::to_string(failed_node) +
                           " recovery_node=" +
                           std::to_string(recovery_node) +
@@ -628,52 +697,30 @@ bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
   }
 
   nofdb::DBFullOwnerRecoveryCommand command;
-  command.set_failed_node_id(static_cast<uint32_t>(failed_node));
-  command.set_failed_global_owner_base(
-      static_cast<uint32_t>(failed_node) * eval11_owner_thread_num_);
-  command.set_failed_global_owner_count(
-      static_cast<uint32_t>(eval11_control_addrs_.size()) *
-      eval11_owner_thread_num_);
-  command.set_owner_thread_num(eval11_owner_thread_num_);
-  if (!eval11_replacement_node_ip_.empty()) {
-    command.set_replacement_node_ip(eval11_replacement_node_ip_);
-  } else {
-    command.set_replacement_node_ip(HostFromEndpoint(
-        eval11_control_addrs_[recovery_node]));
-  }
-  command.set_replacement_ports(eval11_replacement_ports_);
-  command.set_replacement_core_ids(eval11_replacement_core_ids_);
-  command.set_replacement_background_core_ids(
-      eval11_replacement_background_core_ids_);
-  command.set_db_path(eval11_replacement_db_path_);
-  if (!eval11_nof_server_addrs_.empty()) {
-    command.set_nof_server_addrs(eval11_nof_server_addrs_);
-  }
-  if (!eval11_owner_data_transport_.empty()) {
-    command.set_owner_data_transport(eval11_owner_data_transport_);
-  }
-  if (!eval11_replication_mode_.empty()) {
-    command.set_replication_mode(eval11_replication_mode_);
-  }
-  if (!eval11_storage_replica_mode_.empty()) {
-    command.set_storage_replica_mode(eval11_storage_replica_mode_);
+  if (!Eval11BuildRecoveryCommand(failed_node, recovery_node, &command)) {
+    Eval11RecordEvent(failed_event,
+                      "failed_node=" + std::to_string(failed_node) +
+                          " recovery_node=" +
+                          std::to_string(recovery_node) +
+                          " reason=build_command");
+    return false;
   }
 
   nofdb::DBMaintainRequest request;
   nofdb::DBMaintainReply reply;
   std::string payload;
   command.SerializeToString(&payload);
-  request.set_type(nofdb::RECOVER_FULL_OWNER);
+  request.set_type(static_cast<nofdb::MaintainOpType>(maintain_op_type));
   request.set_data(payload);
 
   brpc::Controller cntl;
   nofdb::DBMaintainService_Stub stub(&channel);
-  Eval11RecordEvent("recover_request",
+  Eval11RecordEvent(request_event,
                     "failed_node=" + std::to_string(failed_node) +
                         " recovery_node=" + std::to_string(recovery_node));
   stub.SendMaintainMsg(&cntl, &request, &reply, nullptr);
   if (cntl.Failed() || !reply.ok()) {
-    Eval11RecordEvent("recover_failed",
+    Eval11RecordEvent(failed_event,
                       "failed_node=" + std::to_string(failed_node) +
                           " recovery_node=" +
                           std::to_string(recovery_node) +
@@ -683,18 +730,82 @@ bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
     return false;
   }
 
-  nofdb::DBFullOwnerRecoveryReply recovery_reply;
-  if (!recovery_reply.ParseFromString(reply.data()) || !recovery_reply.ok()) {
-    Eval11RecordEvent("recover_failed",
+  if (!recovery_reply->ParseFromString(reply.data()) ||
+      !recovery_reply->ok()) {
+    Eval11RecordEvent(failed_event,
                       "failed_node=" + std::to_string(failed_node) +
                           " recovery_node=" +
                           std::to_string(recovery_node) +
                           " reason=" +
-                          (recovery_reply.status().empty()
+                          (recovery_reply->status().empty()
                                ? "invalid_recovery_payload"
-                               : recovery_reply.status()));
+                               : recovery_reply->status()));
     return false;
   }
+  return true;
+}
+
+bool FullNoFDB::Eval11PrepareReplacement() {
+  if (!eval11_monitor_enabled_) {
+    Eval11RecordEvent("prepare_failed", "reason=monitor_disabled");
+    return false;
+  }
+  const size_t failed_node = eval11_fault_node_index_;
+  size_t recovery_node = 0;
+  if (!Eval11ResolveRecoveryNode(failed_node, &recovery_node)) {
+    Eval11RecordEvent("prepare_failed",
+                      "failed_node=" + std::to_string(failed_node) +
+                          " reason=no_recovery_node");
+    return false;
+  }
+
+  nofdb::DBFullOwnerRecoveryReply recovery_reply;
+  if (!Eval11SendRecoveryCommand(
+          failed_node, recovery_node, nofdb::PREPARE_FULL_OWNER,
+          "prepare_request", "prepare_failed", &recovery_reply)) {
+    return false;
+  }
+  Eval11RecordEvent("prepare_done",
+                    "failed_node=" + std::to_string(failed_node) +
+                        " recovery_node=" + std::to_string(recovery_node) +
+                        " endpoints=" +
+                        std::to_string(recovery_reply.endpoints_size()) +
+                        " replacement_instance_id=" +
+                        std::to_string(
+                            recovery_reply.replacement_instance_id()) +
+                        " ready_time_ns=" +
+                        std::to_string(recovery_reply.ready_time_ns()) +
+                        " status=" + recovery_reply.status());
+  return true;
+}
+
+bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
+  size_t recovery_node = 0;
+  if (!Eval11ResolveRecoveryNode(failed_node, &recovery_node)) {
+    Eval11RecordEvent("recover_failed",
+                      "failed_node=" + std::to_string(failed_node) +
+                          " reason=no_recovery_node");
+    return false;
+  }
+
+  nofdb::DBFullOwnerRecoveryReply recovery_reply;
+  if (!Eval11SendRecoveryCommand(
+          failed_node, recovery_node, nofdb::RECOVER_FULL_OWNER,
+          "recover_request", "recover_failed", &recovery_reply)) {
+    return false;
+  }
+
+  Eval11RecordEvent("owner_replacement_ready",
+                    "failed_node=" + std::to_string(failed_node) +
+                        " recovery_node=" + std::to_string(recovery_node) +
+                        " endpoints=" +
+                        std::to_string(recovery_reply.endpoints_size()) +
+                        " replacement_instance_id=" +
+                        std::to_string(
+                            recovery_reply.replacement_instance_id()) +
+                        " ready_time_ns=" +
+                        std::to_string(recovery_reply.ready_time_ns()) +
+                        " status=" + recovery_reply.status());
 
   for (int i = 0; i < recovery_reply.endpoints_size(); ++i) {
     const nofdb::DBFullOwnerEndpoint& endpoint =
@@ -1337,6 +1448,9 @@ int FullNoFDB::ReplaceEndpointFromCommand(const std::string& command) {
 int FullNoFDB::Special(const std::string& command) {
   if (command.rfind("REPLACE_ENDPOINT", 0) == 0) {
     return ReplaceEndpointFromCommand(command);
+  }
+  if (command == "EVAL11_PREPARE_REPLACEMENT") {
+    return Eval11PrepareReplacement() ? DB::kOK : DB::kErrorConflict;
   }
   if (command == "PAUSE") {
     const std::string stats_file =

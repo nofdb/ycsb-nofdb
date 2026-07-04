@@ -8,6 +8,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <cstdint>
 #include <string>
 #include <iostream>
 #include <vector>
@@ -35,6 +36,7 @@ static std::string g_export_file;
 static std::string g_histogram_export_file;
 static std::string g_handler_latency_export_file;
 static std::string g_qps_output_file;
+static bool g_qps_timestamped = false;
 
 void UsageMessage(const char *command);
 bool StrStartWith(const char *str, const char *pre);
@@ -124,8 +126,17 @@ void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_record
     std::cerr << "Cannot open QPS output file: " << qps_path << std::endl;
     exit(EXIT_FAILURE);
   }
-  qps_fout << title << std::endl;
+  if (g_qps_timestamped) {
+    qps_fout << "# phase=" << (is_loading ? "load" : "run")
+             << " qps_format=v2" << std::endl;
+    qps_fout << "sample_idx\tsteady_elapsed_ms\tsystem_time_ns\tinterval_ops"
+             << std::endl;
+  } else {
+    qps_fout << title << std::endl;
+  }
 
+  uint64_t sample_idx = 0;
+  const auto steady_start = chrono::steady_clock::now();
   while(false == record_stop_flag.load()){
     this_thread::sleep_for(chrono::seconds(1)); // 每 1s 统计一次
     int total_count = 0;
@@ -133,7 +144,23 @@ void RecordQPS(vector<int>& results, vector<shared_ptr<atomic<int>>>& qps_record
       total_count += qps_record->exchange(0, std::memory_order_relaxed); // 原子地读取当前值并重置为0
     }
     results.emplace_back(total_count);
-    qps_fout << total_count << std::endl;
+    ++sample_idx;
+    if (g_qps_timestamped) {
+      const auto steady_now = chrono::steady_clock::now();
+      const auto system_now = chrono::system_clock::now();
+      const uint64_t steady_elapsed_ms =
+          static_cast<uint64_t>(chrono::duration_cast<chrono::milliseconds>(
+                                    steady_now - steady_start)
+                                    .count());
+      const uint64_t system_time_ns =
+          static_cast<uint64_t>(chrono::duration_cast<chrono::nanoseconds>(
+                                    system_now.time_since_epoch())
+                                    .count());
+      qps_fout << sample_idx << '\t' << steady_elapsed_ms << '\t'
+               << system_time_ns << '\t' << total_count << std::endl;
+    } else {
+      qps_fout << total_count << std::endl;
+    }
   }
   // close filestream automatically
 }
@@ -270,6 +297,8 @@ int main(const int argc, const char *argv[]) {
 #endif
   utils::Properties props;
   string file_name = ParseCommandLine(argc, argv, props);
+  g_qps_timestamped = ParseBoolProperty(props, "qps_timestamped",
+                                        g_qps_timestamped);
 
 #ifdef YCSB_USE_GLOG
   google::InitGoogleLogging(argv[0]);
@@ -509,6 +538,27 @@ int main(const int argc, const char *argv[]) {
       delete db;
       return EXIT_FAILURE;
     }
+  }
+
+  const std::string run_ready_file =
+      props.GetProperty("nofdb_full_run_ready_file");
+  if (!run_ready_file.empty()) {
+    std::ofstream ready_out(run_ready_file, std::ios::out);
+    if (!ready_out) {
+      std::cerr << "Cannot open run ready file: " << run_ready_file
+                << std::endl;
+#ifdef YCSB_USE_GLOG
+      google::ShutdownGoogleLogging();
+#endif
+      delete db;
+      return EXIT_FAILURE;
+    }
+    const uint64_t system_time_ns =
+        static_cast<uint64_t>(chrono::duration_cast<chrono::nanoseconds>(
+                                  chrono::system_clock::now().time_since_epoch())
+                                  .count());
+    ready_out << "event\tns" << std::endl;
+    ready_out << "run_ready\t" << system_time_ns << std::endl;
   }
 
   // Peforms transactions
@@ -891,6 +941,28 @@ string ParseCommandLine(int argc, const char *argv[], utils::Properties &props) 
         g_qps_output_file = argv[argindex];
         argindex++;
     }
+    else if (strcmp(argv[argindex], "-qps_timestamped") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("qps_timestamped", argv[argindex]);
+        argindex++;
+    }
+    else if (strcmp(argv[argindex], "-run_ready_file") == 0)
+    {
+        argindex++;
+        if (argindex >= argc)
+        {
+            UsageMessage(argv[0]);
+            exit(0);
+        }
+        props.SetProperty("nofdb_full_run_ready_file", argv[argindex]);
+        argindex++;
+    }
     else if (strcmp(argv[argindex], "-phase_pause_seconds") == 0)
     {
         argindex++;
@@ -1067,6 +1139,8 @@ void UsageMessage(const char *command) {
   cout << "  -histogram_export_file: machine-readable latency histogram CSV output file" << endl;
   cout << "  -handler_latency_export_file: per-handler read latency TSV output file" << endl;
   cout << "  -qps_output_file: per-second QPS output file when QPS_RECORD is enabled" << endl;
+  cout << "  -qps_timestamped: true or false; include sample_idx, elapsed_ms, and system_time_ns in QPS output" << endl;
+  cout << "  -run_ready_file: optional marker file written after pre-run special commands and before run threads start" << endl;
   cout << "  -eval09_trace_enabled: true or false; enable sampled KV/storage split trace" << endl;
   cout << "  -eval09_trace_samples_output: sampled request trace TSV output file" << endl;
   cout << "  -eval09_trace_summary_output: sampled trace summary TSV output file" << endl;

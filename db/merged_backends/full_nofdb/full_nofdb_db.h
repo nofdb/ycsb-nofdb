@@ -16,6 +16,11 @@
 #include "nofdb_connection.h"
 #include "nofdb_high_performance_client.h"
 
+namespace nofdb {
+class DBFullOwnerRecoveryCommand;
+class DBFullOwnerRecoveryReply;
+}  // namespace nofdb
+
 namespace ycsbc {
 
 struct FullNoFDBThreadContext;
@@ -70,6 +75,16 @@ class FullNoFDB : public DB {
   void StopEval11Monitor();
   void Eval11MonitorLoop();
   bool Eval11CheckNode(size_t node);
+  bool Eval11ResolveRecoveryNode(size_t failed_node,
+                                 size_t* recovery_node) const;
+  bool Eval11BuildRecoveryCommand(size_t failed_node, size_t recovery_node,
+                                  nofdb::DBFullOwnerRecoveryCommand* command) const;
+  bool Eval11SendRecoveryCommand(size_t failed_node, size_t recovery_node,
+                                 int maintain_op_type,
+                                 const std::string& request_event,
+                                 const std::string& failed_event,
+                                 nofdb::DBFullOwnerRecoveryReply* recovery_reply);
+  bool Eval11PrepareReplacement();
   bool Eval11RecoverNode(size_t failed_node);
   void Eval11RecordEvent(const std::string& event,
                          const std::string& detail) const;
@@ -133,6 +148,7 @@ class FullNoFDB : public DB {
   uint32_t eval11_heartbeat_timeout_ms_ = 50;
   uint32_t eval11_recovery_timeout_ms_ = 60000;
   uint32_t eval11_failure_threshold_ = 2;
+  uint32_t eval11_fault_node_index_ = 0;
   int eval11_recovery_node_index_ = -1;
   uint32_t eval11_owner_thread_num_ = 1;
   std::string eval11_replacement_ports_;
