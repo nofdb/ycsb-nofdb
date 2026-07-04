@@ -355,7 +355,7 @@ bool LocalOwnerNoFDB::SubmitPending(OwnerState* owner) {
     switch (request->op) {
       case LocalOwnerRequest::Op::kPut: {
         ROCKSDB_NAMESPACE::WriteOptions options;
-        options.sync = false;
+        options.sync = sync_writes_;
         request->runtime.EnableWriteTrace(request->trace_enabled);
         status = nofdb_->SubmitOwnerRuntimePut(
             options, ROCKSDB_NAMESPACE::Slice(*request->key),
@@ -365,7 +365,7 @@ bool LocalOwnerNoFDB::SubmitPending(OwnerState* owner) {
       }
       case LocalOwnerRequest::Op::kDelete: {
         ROCKSDB_NAMESPACE::WriteOptions options;
-        options.sync = false;
+        options.sync = sync_writes_;
         request->runtime.EnableWriteTrace(request->trace_enabled);
         status = nofdb_->SubmitOwnerRuntimeDelete(
             options, ROCKSDB_NAMESPACE::Slice(*request->key),
