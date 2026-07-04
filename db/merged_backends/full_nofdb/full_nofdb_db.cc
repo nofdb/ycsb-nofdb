@@ -501,6 +501,8 @@ void FullNoFDB::InitEval11Monitor(const utils::Properties& props) {
       props.GetProperty("nofdb_full_eval11_replacement_ports");
   eval11_replacement_core_ids_ =
       props.GetProperty("nofdb_full_eval11_replacement_core_ids");
+  eval11_replacement_background_core_ids_ =
+      props.GetProperty("nofdb_full_eval11_replacement_background_core_ids");
   eval11_replacement_db_path_ =
       props.GetProperty("nofdb_full_eval11_replacement_db_path");
   eval11_replacement_node_ip_ =
@@ -521,9 +523,10 @@ void FullNoFDB::InitEval11Monitor(const utils::Properties& props) {
 
   if (eval11_replacement_ports_.empty() ||
       eval11_replacement_core_ids_.empty() ||
+      eval11_replacement_background_core_ids_.empty() ||
       eval11_replacement_db_path_.empty()) {
     throw std::invalid_argument(
-        "Eval11 monitor requires replacement ports, core ids and db path");
+        "Eval11 monitor requires replacement ports, owner/background core ids and db path");
   }
 
   eval11_monitor_stop_.store(false, std::memory_order_release);
@@ -640,6 +643,8 @@ bool FullNoFDB::Eval11RecoverNode(size_t failed_node) {
   }
   command.set_replacement_ports(eval11_replacement_ports_);
   command.set_replacement_core_ids(eval11_replacement_core_ids_);
+  command.set_replacement_background_core_ids(
+      eval11_replacement_background_core_ids_);
   command.set_db_path(eval11_replacement_db_path_);
   if (!eval11_nof_server_addrs_.empty()) {
     command.set_nof_server_addrs(eval11_nof_server_addrs_);

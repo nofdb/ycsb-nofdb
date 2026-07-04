@@ -137,6 +137,7 @@ class FullNoFDB : public DB {
   uint32_t eval11_owner_thread_num_ = 1;
   std::string eval11_replacement_ports_;
   std::string eval11_replacement_core_ids_;
+  std::string eval11_replacement_background_core_ids_;
   std::string eval11_replacement_db_path_;
   std::string eval11_replacement_node_ip_;
   std::string eval11_nof_server_addrs_;
