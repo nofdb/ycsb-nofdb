@@ -433,7 +433,7 @@ if(YCSB_NOFDB_LOCAL_OWNER)
         "bRPC/butil headers for local-owner NoFDB")
 
     set(NOFDB_ROCKSDB_IMPORTED_LIB "${NOFDB_ROCKSDB_BUILD_DIR}/librocksdb.a")
-    if(EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}")
+    if(EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}" AND NOT NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL)
         if(NOT TARGET rocksdb_nofdb)
             add_library(rocksdb_nofdb STATIC IMPORTED)
             set_target_properties(rocksdb_nofdb PROPERTIES
@@ -444,6 +444,11 @@ if(YCSB_NOFDB_LOCAL_OWNER)
         include("${NOFDB_ROOT}/deps/rocksdb-nofdb/db/nofdb/table/cmake/FindSPDK.cmake")
         set(NOFDB_ROCKSDB_TARGET rocksdb_nofdb)
     else()
+        if(NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL AND EXISTS "${NOFDB_ROCKSDB_IMPORTED_LIB}")
+            message(STATUS
+                "NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL=ON: ignoring imported rocksdb-nofdb "
+                "library and building an isolated Eval11 RocksDB/NoFDB binary")
+        endif()
         if(NOT DEFINED SPDK_LIBRARY_DEPENDENCIES)
             include("${NOFDB_ROOT}/deps/rocksdb-nofdb/db/nofdb/table/cmake/FindSPDK.cmake")
         endif()
