@@ -195,6 +195,8 @@ if(YCSB_BRPC_ROCKSDB_BASELINE)
     ycsb_require_found(YCSB_BRPC_LIB "bRPC library")
     find_library(YCSB_GFLAGS_LIB NAMES gflags HINTS "${NOFDB_DEPS_PREFIX}/lib")
     ycsb_require_found(YCSB_GFLAGS_LIB "gflags library")
+    find_library(YCSB_GLOG_LIB NAMES glog HINTS "${NOFDB_DEPS_PREFIX}/lib")
+    ycsb_require_found(YCSB_GLOG_LIB "glog library for bRPC baseline")
     find_library(YCSB_LEVELDB_LIB NAMES leveldb HINTS "${NOFDB_DEPS_PREFIX}/lib")
     ycsb_require_found(YCSB_LEVELDB_LIB "LevelDB library")
     find_library(YCSB_EVENT_LIB NAMES event HINTS "${NOFDB_DEPS_PREFIX}/lib")
@@ -376,6 +378,7 @@ if(YCSB_BRPC_ROCKSDB_BASELINE)
         PRIVATE
             ${YCSB_BRPC_LIB}
             ${YCSB_GFLAGS_LIB}
+            ${YCSB_GLOG_LIB}
             ${YCSB_LEVELDB_LIB}
             ${YCSB_EVENT_LIB}
             ${YCSB_IBVERBS_LIB}
