@@ -131,6 +131,8 @@ option(NOFDB_WAL_BUFFERED_NVMEOF_MODE
     "Build NoFDB/YCSB objects with WAL buffered NVMe-oF mode enabled" OFF)
 option(NOFDB_BACKGROUND_CHUNKED_WRITE
     "Build NoFDB/YCSB objects with chunked background write enabled" ON)
+option(NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL
+    "Build NoFDB/YCSB objects with the larger SST slot pool used only by Eval11 recovery-image construction" OFF)
 set(NOFDB_SPDK_ROOT "${NOFDB_ROOT}/deps/spdk-nofdb" CACHE PATH
     "SPDK source root for NoFDB plugin")
 set(NOFDB_BRPC_ROOT "${NOFDB_ROOT}/deps/brpc-nofdb" CACHE PATH
@@ -456,6 +458,9 @@ if(YCSB_NOFDB_LOCAL_OWNER)
             "Enable NoFDB WAL buffered NVMe-oF mode" FORCE)
         set(NOFDB_BACKGROUND_CHUNKED_WRITE "${NOFDB_BACKGROUND_CHUNKED_WRITE}" CACHE BOOL
             "Enable NoFDB chunked background write path" FORCE)
+        set(NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL
+            "${NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL}" CACHE BOOL
+            "Enable the Eval11 recovery-only large NoFDB SST slot pool" FORCE)
         add_subdirectory("${NOFDB_ROOT}/deps/rocksdb-nofdb"
             "${CMAKE_BINARY_DIR}/rocksdb-nofdb")
         set(NOFDB_ROCKSDB_TARGET rocksdb)
@@ -492,6 +497,9 @@ if(YCSB_NOFDB_LOCAL_OWNER)
     endif()
     if(NOFDB_WAL_BUFFERED_NVMEOF_MODE)
         target_compile_definitions(ycsb_nofdb_local_owner PRIVATE NOFDB_WAL_BUFFERED_NVMEOF_MODE)
+    endif()
+    if(NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL)
+        target_compile_definitions(ycsb_nofdb_local_owner PRIVATE NOFDB_EVAL11_RECOVERY_LARGE_SST_POOL)
     endif()
     target_link_libraries(ycsb_nofdb_local_owner PRIVATE
         TBB::tbb
