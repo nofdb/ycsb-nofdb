@@ -436,6 +436,9 @@ void StartEval09Trace(Slot* slot, kv_latency_trace::OperationType operation,
 std::vector<kv_latency_trace::StorageEvent> BuildNoFDBWriteStorageEvents(
     const ROCKSDB_NAMESPACE::NoFDBForegroundWriteTrace& trace, bool ok) {
   std::vector<kv_latency_trace::StorageEvent> events;
+  if (!trace.enabled) {
+    return events;
+  }
   kv_latency_trace::StorageEvent wal;
   wal.layer = "nofdb_io";
   wal.file_type = "wal";
@@ -450,6 +453,9 @@ std::vector<kv_latency_trace::StorageEvent> BuildNoFDBWriteStorageEvents(
 std::vector<kv_latency_trace::StorageEvent> BuildNoFDBReadStorageEvents(
     const ROCKSDB_NAMESPACE::NoFDBForegroundReadTrace& trace, bool ok) {
   std::vector<kv_latency_trace::StorageEvent> events;
+  if (!trace.enabled) {
+    return events;
+  }
   const uint64_t storage_us =
       trace.value_io_prepare_submit_us + trace.value_io_wait_us;
   if (storage_us == 0 && trace.value_io_subop_count == 0) {
@@ -459,7 +465,7 @@ std::vector<kv_latency_trace::StorageEvent> BuildNoFDBReadStorageEvents(
   value_io.layer = "nofdb_io";
   value_io.file_type = "value";
   value_io.operation = "foreground_value_read_submit_wait";
-  value_io.bytes = 0;
+  value_io.bytes = trace.value_io_bytes;
   value_io.latency_ns = storage_us * 1000ULL;
   value_io.ok = ok;
   events.push_back(std::move(value_io));
