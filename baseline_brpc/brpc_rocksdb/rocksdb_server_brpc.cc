@@ -867,10 +867,12 @@ private:
     const std::string role =
         replica_index == 1 ? "secondary_1" : "secondary_2";
     uint64_t send_ns = NowNs();
-    AddSpan(&replica_reply, role, "primary_secondary_send", &request,
-            send_ns, send_ns, "OK", address);
     stub.Test(&cntl, &forwarded, &replica_reply, NULL);
     uint64_t reply_ns = NowNs();
+    // Add this after stub.Test(): brpc overwrites the response object while
+    // decoding, so spans added before the RPC would be lost.
+    AddSpan(&replica_reply, role, "primary_secondary_send", &request,
+            send_ns, send_ns, "OK", address);
     AddSpan(&replica_reply, role, "primary_secondary_reply", &request,
             reply_ns, reply_ns, cntl.Failed() ? "ERROR" : "OK", address);
     if (cntl.Failed()) {
