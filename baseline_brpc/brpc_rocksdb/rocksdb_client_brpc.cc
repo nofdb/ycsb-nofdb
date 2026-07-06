@@ -2,8 +2,10 @@
 #include "test.pb.h"
 
 #include <cctype>
+#include <ctime>
 #include <cstdlib>
 #include <sstream>
+#include <time.h>
 #include <unistd.h>
 
 using brpc::Channel;
@@ -13,10 +15,12 @@ using test::TraceSpan;
 
 namespace {
 uint64_t NowNs() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+  }
+  return 0;
 }
 
 bool EnvEnabled(const char *name) {
@@ -194,7 +198,7 @@ TraceSpan RocksDBClientBrpc::MakeSpan(
   span.set_start_ns(static_cast<int64_t>(start_ns));
   span.set_end_ns(static_cast<int64_t>(end_ns));
   span.set_duration_ns(static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
-  span.set_clock_domain("client_steady");
+  span.set_clock_domain("ptp_realtime:brpc_rocksdb_client");
   span.set_node_id(node_id_);
   span.set_status(status);
   span.set_extra(extra);

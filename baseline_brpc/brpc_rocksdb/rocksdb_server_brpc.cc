@@ -19,6 +19,8 @@
 #include <condition_variable>
 #include <exception>
 #include <iostream>
+#include <ctime>
+#include <time.h>
 #include <utility>
 
 #include <rocksdb/db.h>
@@ -90,10 +92,12 @@ static bool g_enable_stats;
 static uint64_t g_kv_size;
 
 uint64_t NowNs() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+  }
+  return 0;
 }
 
 int parse_point(const std::string &addr, butil::EndPoint &point){
@@ -634,7 +638,7 @@ private:
     span->set_start_ns(static_cast<int64_t>(start_ns));
     span->set_end_ns(static_cast<int64_t>(end_ns));
     span->set_duration_ns(static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
-    span->set_clock_domain("server_steady");
+    span->set_clock_domain("ptp_realtime:brpc_rocksdb_server");
     span->set_node_id(FLAGS_node_id);
     span->set_status(status);
     span->set_extra(extra);

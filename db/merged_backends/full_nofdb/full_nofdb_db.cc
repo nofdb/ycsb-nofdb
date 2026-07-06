@@ -7,6 +7,7 @@
 
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <time.h>
 #include <utility>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -883,10 +885,12 @@ void FullNoFDB::InitLatencyBreakdown(const utils::Properties& props) {
 }
 
 uint64_t FullNoFDB::NowNs() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::system_clock::now().time_since_epoch())
-          .count());
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+  }
+  return 0;
 }
 
 uint64_t FullNoFDB::StableKeyHash(const std::string& key) {
@@ -919,7 +923,7 @@ void FullNoFDB::WriteLatencyBreakdownFile() {
   out << "sample_seq\ttrace_id\tcorrelation_id\ttransport\top\tkey_hash"
       << "\tkey_bytes\tvalue_bytes\tstatus\tclient_send_ns\tserver_receive_ns"
       << "\tserver_reply_ns\tclient_done_ns\trpc_request_us"
-      << "\trpc_response_us\tclient_total_us\n";
+      << "\trpc_response_us\tclient_total_us\tclock_domain\n";
   for (const std::string& row : rows) {
     out << row << '\n';
   }
@@ -988,7 +992,8 @@ void FullNoFDB::EndClientLatencySample(const char* op, bool sampled,
       << '\t' << status_code << '\t' << client_send_ns << '\t'
       << timing.server_receive_ns << '\t' << timing.server_reply_ns << '\t'
       << client_done_ns << '\t' << rpc_request_us << '\t'
-      << rpc_response_us << '\t' << total_us;
+      << rpc_response_us << '\t' << total_us << '\t'
+      << "ptp_realtime:nofdb_client";
   std::lock_guard<std::mutex> lock(latency_mu_);
   latency_rows_.push_back(row.str());
 }
