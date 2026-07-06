@@ -91,6 +91,9 @@ static bool g_enable_stats;
 
 static uint64_t g_kv_size;
 
+static const char kBrpcRocksdbServerClockDomain[] __attribute__((used)) =
+    "ptp_realtime:brpc_rocksdb_server";
+
 uint64_t ServerRealtimeNs() {
   struct timespec ts;
   if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
@@ -1006,7 +1009,7 @@ void PerfTestImpl::AddSpan(PerfReply* reply, const std::string &role,
   span->set_end_ns(static_cast<int64_t>(end_ns));
   span->set_duration_ns(
       static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
-  span->set_clock_domain("ptp_realtime:brpc_rocksdb_server");
+  span->set_clock_domain(kBrpcRocksdbServerClockDomain);
   span->set_node_id(FLAGS_node_id);
   span->set_status(status);
   span->set_extra(extra);
