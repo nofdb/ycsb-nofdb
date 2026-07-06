@@ -91,7 +91,7 @@ static bool g_enable_stats;
 
 static uint64_t g_kv_size;
 
-uint64_t NowNs() {
+uint64_t ServerRealtimeNs() {
   struct timespec ts;
   if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
@@ -624,25 +624,7 @@ private:
   void AddSpan(PerfReply* reply, const std::string &role,
                const std::string &event, const PerfRequest* request,
                uint64_t start_ns, uint64_t end_ns,
-               const std::string &status, const std::string &extra = "")
-  {
-    if (!TraceEnabled(request)) {
-      return;
-    }
-    TraceSpan* span = reply->add_trace_spans();
-    span->set_source("brpc_rocksdb");
-    span->set_role(role);
-    span->set_event(event);
-    span->set_op_id(request->op_id());
-    span->set_trace_id(request->trace_id());
-    span->set_start_ns(static_cast<int64_t>(start_ns));
-    span->set_end_ns(static_cast<int64_t>(end_ns));
-    span->set_duration_ns(static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
-    span->set_clock_domain("ptp_realtime:brpc_rocksdb_server");
-    span->set_node_id(FLAGS_node_id);
-    span->set_status(status);
-    span->set_extra(extra);
-  }
+               const std::string &status, const std::string &extra = "");
 
   void CopySpans(const PerfReply &from, PerfReply* to)
   {
@@ -866,9 +848,9 @@ private:
     test::PerfTest_Stub stub(channel);
     const std::string role =
         replica_index == 1 ? "secondary_1" : "secondary_2";
-    uint64_t send_ns = NowNs();
+    uint64_t send_ns = ServerRealtimeNs();
     stub.Test(&cntl, &forwarded, &replica_reply, NULL);
-    uint64_t reply_ns = NowNs();
+    uint64_t reply_ns = ServerRealtimeNs();
     // Add this after stub.Test(): brpc overwrites the response object while
     // decoding, so spans added before the RPC would be lost.
     AddSpan(&replica_reply, role, "primary_secondary_send", &request,
@@ -885,7 +867,7 @@ private:
 
   void HandlePrimaryWrite(const PerfRequest* request, PerfReply* reply)
   {
-    uint64_t fanout_ns = NowNs();
+    uint64_t fanout_ns = ServerRealtimeNs();
     AddSpan(reply, "primary", "primary_fanout_start", request, fanout_ns,
             fanout_ns, "OK");
 
@@ -900,9 +882,9 @@ private:
       }));
     }
 
-    uint64_t local_start = NowNs();
+    uint64_t local_start = ServerRealtimeNs();
     bool local_ok = ApplyLocalRequest(request, reply, "primary");
-    uint64_t local_end = NowNs();
+    uint64_t local_end = ServerRealtimeNs();
     AddSpan(reply, "primary", "primary_kv_path", request, local_start,
             local_end, local_ok ? "OK" : "ERROR");
 
@@ -923,7 +905,7 @@ private:
         forwarded ? (request->replica_index() == 1 ? "secondary_1" : "secondary_2")
                   : "primary";
 
-    uint64_t receive_ns = NowNs();
+    uint64_t receive_ns = ServerRealtimeNs();
     AddSpan(reply, role,
             forwarded ? "secondary_request_received" : "primary_request_received",
             request, receive_ns, receive_ns, "OK");
@@ -932,15 +914,15 @@ private:
         IsWriteRequest(request) && request->replica_addresses_size() > 1) {
       HandlePrimaryWrite(request, reply);
     } else {
-      uint64_t local_start = NowNs();
+      uint64_t local_start = ServerRealtimeNs();
       bool ok = ApplyLocalRequest(request, reply, role);
-      uint64_t local_end = NowNs();
+      uint64_t local_end = ServerRealtimeNs();
       AddSpan(reply, role, forwarded ? "secondary_kv_path" : "primary_kv_path",
               request, local_start, local_end, ok ? "OK" : "ERROR");
       reply->set_ok(ok);
     }
 
-    uint64_t response_ns = NowNs();
+    uint64_t response_ns = ServerRealtimeNs();
     AddSpan(reply, role,
             forwarded ? "secondary_response_ready" : "primary_response_ready",
             request, response_ns, response_ns, reply->ok() ? "OK" : "ERROR");
@@ -1002,6 +984,33 @@ private:
   std::thread stats_recorder_;
   Stats server_stats_;
 };
+
+__attribute__((noinline))
+void PerfTestImpl::AddSpan(PerfReply* reply, const std::string &role,
+                           const std::string &event,
+                           const PerfRequest* request,
+                           uint64_t start_ns, uint64_t end_ns,
+                           const std::string &status,
+                           const std::string &extra)
+{
+  if (!TraceEnabled(request)) {
+    return;
+  }
+  TraceSpan* span = reply->add_trace_spans();
+  span->set_source("brpc_rocksdb");
+  span->set_role(role);
+  span->set_event(event);
+  span->set_op_id(request->op_id());
+  span->set_trace_id(request->trace_id());
+  span->set_start_ns(static_cast<int64_t>(start_ns));
+  span->set_end_ns(static_cast<int64_t>(end_ns));
+  span->set_duration_ns(
+      static_cast<int64_t>(end_ns >= start_ns ? end_ns - start_ns : 0));
+  span->set_clock_domain("ptp_realtime:brpc_rocksdb_server");
+  span->set_node_id(FLAGS_node_id);
+  span->set_status(status);
+  span->set_extra(extra);
+}
 
 }
 
