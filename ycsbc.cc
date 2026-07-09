@@ -704,7 +704,8 @@ int main(const int argc, const char *argv[]) {
       final_rc = EXIT_FAILURE;
     }
   }
-  if (!props.GetProperty("nofdb_full_read_cache_stats_file").empty() &&
+  if ((!props.GetProperty("nofdb_full_read_cache_stats_file").empty() ||
+       !props.GetProperty("nofdb_full_wal_buffer_stats_file").empty()) &&
       !send_pause_after_run) {
     const int pause_rc = db->Special("PAUSE");
     if (pause_rc != ycsbc::DB::kOK) {

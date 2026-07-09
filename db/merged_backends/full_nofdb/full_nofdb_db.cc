@@ -1458,15 +1458,33 @@ int FullNoFDB::Special(const std::string& command) {
     return Eval11PrepareReplacement() ? DB::kOK : DB::kErrorConflict;
   }
   if (command == "PAUSE") {
-    const std::string stats_file =
+    const std::string read_cache_stats_file =
         props_.GetProperty("nofdb_full_read_cache_stats_file");
-    if (!stats_file.empty()) {
+    if (!read_cache_stats_file.empty()) {
       std::vector<std::string> responses;
       const int rc = NativeControlAll("SNAPSHOT_READ_CACHE_STATS", &responses);
       if (rc != DB::kOK) {
         return rc;
       }
-      return WriteReadCacheStats(stats_file, responses);
+      const int write_rc =
+          WriteReadCacheStats(read_cache_stats_file, responses);
+      if (write_rc != DB::kOK) {
+        return write_rc;
+      }
+    }
+    const std::string wal_buffer_stats_file =
+        props_.GetProperty("nofdb_full_wal_buffer_stats_file");
+    if (!wal_buffer_stats_file.empty()) {
+      std::vector<std::string> responses;
+      const int rc = NativeControlAll("SNAPSHOT_WAL_BUFFER_STATS", &responses);
+      if (rc != DB::kOK) {
+        return rc;
+      }
+      const int write_rc =
+          WriteWALBufferStats(wal_buffer_stats_file, responses);
+      if (write_rc != DB::kOK) {
+        return write_rc;
+      }
     }
     return DB::kOK;
   }
@@ -1582,6 +1600,28 @@ int FullNoFDB::WriteReadCacheStats(
     }
     out << responses[i];
     if (responses[i].back() != '\n') {
+      out << '\n';
+    }
+  }
+  return DB::kOK;
+}
+
+int FullNoFDB::WriteWALBufferStats(
+    const std::string& path, const std::vector<std::string>& responses) const {
+  std::ofstream out(path);
+  if (!out) {
+    std::cerr << "Cannot open NoFDB WAL buffer stats file: " << path
+              << std::endl;
+    return DB::kErrorConflict;
+  }
+  out << "handler_id\tenabled\trecords_buffered\tclient_payload_bytes\t"
+         "pages_sealed\tpages_submitted\tpages_completed\tpages_failed\n";
+  for (const std::string& response : responses) {
+    if (response.empty()) {
+      continue;
+    }
+    out << response;
+    if (response.back() != '\n') {
       out << '\n';
     }
   }

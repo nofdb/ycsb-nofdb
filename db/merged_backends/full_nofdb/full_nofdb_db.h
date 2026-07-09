@@ -116,6 +116,8 @@ class FullNoFDB : public DB {
                        std::vector<std::string>* responses);
   int WriteReadCacheStats(const std::string& path,
                           const std::vector<std::string>& responses) const;
+  int WriteWALBufferStats(const std::string& path,
+                          const std::vector<std::string>& responses) const;
   void InitLatencyBreakdown(const utils::Properties& props);
   int HandleStatus(const char* op, int code) const;
   const char* TransportLabel() const;
