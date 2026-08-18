@@ -59,6 +59,8 @@ const string CoreWorkload::READMODIFYWRITE_PROPORTION_DEFAULT = "0.0";
 const string CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY =
     "requestdistribution";
 const string CoreWorkload::REQUEST_DISTRIBUTION_DEFAULT = "uniform";
+const string CoreWorkload::REQUEST_KEY_PROPERTY = "requestkey";
+const string CoreWorkload::REQUEST_KEY_DEFAULT = "0";
 const string CoreWorkload::ZIPFIAN_CONSTANT_PROPERTY = "zipfianconstant";
 const string CoreWorkload::ZIPFIAN_CONSTANT_DEFAULT = "0.99";
 
@@ -164,6 +166,31 @@ void CoreWorkload::Init(const utils::Properties &p) {
     
   } else if (request_dist == "latest") {
     key_chooser_ = new SkewedLatestGenerator(insert_key_sequence_);
+
+  } else if (request_dist == "constant") {
+    const std::string request_key_text =
+        p.GetProperty(REQUEST_KEY_PROPERTY, REQUEST_KEY_DEFAULT);
+    if (request_key_text.empty() || request_key_text.front() == '-') {
+      throw utils::Exception("Invalid constant request key: " +
+                             request_key_text);
+    }
+    uint64_t request_key = 0;
+    try {
+      size_t parsed = 0;
+      request_key = std::stoull(request_key_text, &parsed);
+      if (parsed != request_key_text.size()) {
+        throw utils::Exception("Invalid constant request key: " +
+                               request_key_text);
+      }
+    } catch (const std::exception&) {
+      throw utils::Exception("Invalid constant request key: " +
+                             request_key_text);
+    }
+    if (request_key >= record_count_) {
+      throw utils::Exception("Constant request key is outside the loaded keyspace: " +
+                             request_key_text);
+    }
+    key_chooser_ = new ConstGenerator(request_key);
     
   } else {
     throw utils::Exception("Unknown request distribution: " + request_dist);

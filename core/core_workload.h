@@ -104,10 +104,12 @@ class CoreWorkload {
   
   /// 
   /// The name of the property for the the distribution of request keys.
-  /// Options are "uniform", "zipfian" and "latest".
+  /// Options are "uniform", "zipfian", "latest", and "constant".
   ///
   static const std::string REQUEST_DISTRIBUTION_PROPERTY;
   static const std::string REQUEST_DISTRIBUTION_DEFAULT;
+  static const std::string REQUEST_KEY_PROPERTY;
+  static const std::string REQUEST_KEY_DEFAULT;
   static const std::string ZIPFIAN_CONSTANT_PROPERTY;
   static const std::string ZIPFIAN_CONSTANT_DEFAULT;
   
