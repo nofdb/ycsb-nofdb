@@ -525,6 +525,44 @@ int main(const int argc, const char *argv[]) {
   }
   std::cout << "Starting performing transactions......" << std::endl << std::endl;
 
+  const bool pre_run_update_constant_key =
+      ParseBoolProperty(props, "pre_run_update_constant_key", false);
+  if (pre_run_update_constant_key) {
+#ifdef TWITTER_TRACE
+    std::cerr << "pre_run_update_constant_key is unsupported for Twitter traces"
+              << std::endl;
+    delete db;
+    return EXIT_FAILURE;
+#else
+    const std::string request_distribution = props.GetProperty(
+        ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_PROPERTY,
+        ycsbc::CoreWorkload::REQUEST_DISTRIBUTION_DEFAULT);
+    if (request_distribution != "constant") {
+      std::cerr << "pre_run_update_constant_key requires "
+                   "requestdistribution=constant"
+                << std::endl;
+      delete db;
+      return EXIT_FAILURE;
+    }
+
+    const std::string table = wl->NextTable();
+    const std::string key = wl->NextTransactionKey();
+    std::vector<ycsbc::DB::KVPair> values;
+    wl->BuildValues(values);
+    const int update_rc = db->Update(table, key, values);
+    if (update_rc != ycsbc::DB::kOK) {
+      std::cerr << "Pre-run constant-key update failed, rc=" << update_rc
+                << " key=" << key << std::endl;
+      delete db;
+      return EXIT_FAILURE;
+    }
+    std::cout << "# Pre-run constant-key update: logical_key="
+              << props.GetProperty(ycsbc::CoreWorkload::REQUEST_KEY_PROPERTY,
+                                   ycsbc::CoreWorkload::REQUEST_KEY_DEFAULT)
+              << " key=" << key << " status=ok" << std::endl;
+#endif
+  }
+
   const std::string special_before_run =
       props.GetProperty("nofdb_full_special_before_run");
   if (!special_before_run.empty()) {
